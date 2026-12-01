@@ -1,293 +1,211 @@
-# Bikonect — Application Mobile Flutter & Cockpit Connecté
+# ⚡ Firmware ESP32 Bikonect (Bikaleo)
 
-<div align="center">
+Firmware C++ embarqué ultra-optimisé pour microcontrôleur **ESP32**, conçu pour piloter le système d'éclairage réactif, la télémétrie temps réel et la signalisation du vélo connecté **Bikonect**. 
 
-# 🚲 Bikonect — Application Mobile Flutter & Cockpit Connecté
-
-<b>Interface de contrôle cockpit haut de gamme, télémétrie temps réel et sécurité embarquée pour vélo connecté.</b>
-
-</div>
+Le code est structuré autour d'une architecture multi-tâches non-bloquante (`millis()`, interruptions matérielles ISR) qui exploite les périphériques matériels dédiés de l'ESP32 (**8 canaux RMT**, **timers PWM LEDC**, **contrôleur NimBLE BLE UART**) afin de garantir une fluidité d'affichage constante et une réactivité instantanée sans surcharger le processeur.
 
 ---
+
+## 🛠️ Architecture Logicielle & Performance
 
 > [!NOTE]
-> **Bikonect Mobile** est une application Flutter native conçue pour piloter et surveiller l'ensemble des fonctions électroniques d'un vélo connecté via un microcontrôleur embarqué (ESP32). Le présent dépôt héberge **exclusivement l'application mobile Flutter**. Le matériel vélo intervient uniquement en tant que périphérique récepteur et émetteur de trames séries délimitées par `\n`.
-
----
-
-## 💡 Concept & Philosophie
-
-L'application **Bikonect** transforme un smartphone Android en un **cockpit de pilotage immersif et épuré**. Développée sous Flutter, elle met l'accent sur la lisibilité en conduite, la réactivité ultra-basse latence en Bluetooth et la sécurité active du cycliste.
-
-### Pourquoi Bikonect ?
-* **Visibilité Maximale en Conduite** : Un design sombre monochrome (`#000000` / `#FFFFFF`) à haut contraste, éliminant les reflets et préservant l'autonomie sur écran OLED.
-* **Ergonomie Cockpit Adaptative** : Passage automatique en mode paysage immersif lors du basculement sur le Dashboard route.
-* **Protocole Série Universel** : Communication transparente avec le microcontrôleur vélo à l'aide de trames textuelles délimitées par `\n`.
-* **Dispositif de Sécurité Intelligent** : Escalade d'assistance manuelle et surveillance de télémétrie basée sur l'écartement de vitesse GPS / roue.
-
----
-
-## 📱 Architecture et Design Système
-
-L'application s'articule autour de **5 sections principales**, orchestrées pour un accès fluide du bout des doigts.
+> Le firmware s'exécute sur un **ESP32-WROOM-32 (38 broches)**. Toute la génération des signaux temporels stricts des rubans LED est déléguée au périphérique matériel RMT, libérant ainsi 100 % de la puissance des deux cœurs CPU pour la télémétrie et la pile Bluetooth.
 
 ```
-┌────────────────────────────────────────────────────────────────────────┐
-│                        BIKONECT FLUTTER APP                            │
-├──────────────┬──────────────────┬───────────────┬──────────────────────┤
-│ 🏠 Accueil   │ 🖥️ Dashboard     │ 🎛️ Studio     │ ⚙️ Personnalisation │
-│  (Portrait)  │  (Paysage Forcé) │  (Launchpad)  │   & Dev Tools        │
-└──────────────┴──────────────────┴───────────────┴──────────────────────┘
+                    ┌─────────────────────────────────────────┐
+                    │            ESP32 Microcontroller        │
+                    │                                         │
+ ┌──────────────┐   │  ┌──────────────┐     ┌──────────────┐  │   ┌──────────────┐
+ │   NimBLE     ├───┼─►│   Core 0     │     │   Core 1     ├──┼──►│ 8 Canaux RMT │
+ │  BLE UART    │   │  │ (BT / Async) │     │ (Setup/Loop) │  │   │ 142x WS2815  │
+ └──────────────┘   │  └──────┬───────┘     └──────┬───────┘  │   └──────────────┘
+                    │         │                    │          │
+ ┌──────────────┐   │         ▼                    ▼          │   ┌──────────────┐
+ │ Capteurs ISR ├───┼─────────────────────────────────────────┼──►│ MOSFET / PWM │
+ │ SW-WHL / BRK │   │        Machine à États & Télémétrie     │   │ Phares / Buz │
+ └──────────────┘   └─────────────────────────────────────────┘   └──────────────┘
 ```
 
-> [!TIP]
-> **Styles Visuels Interchangeables** : L'application propose deux rendus graphiques globaux :
-> 1. **High Contrast** : Structure géométrique pure à contours nets et sélecteur de couleur d'accentuation.
-> 2. **Modern (Dark Smoked Glass)** : Effet verre poli sombre (*frosted glass*) avec micro-bordure translucide de 1 px et flou d'arrière-plan.
+### Points Clés de l'Architecture
+- **Multiplexage RMT Matériel** : Allocation directe des **8 canaux Remote Control (RMT)** de l'ESP32 pour piloter 8 lignes d'éclairage indépendantes (142 pixels WS2815 en ordre couleur `RGB`).
+- **Pile BLE NimBLE-Arduino** : Empreinte mémoire minimale (RAM/Flash) et gestion ultra-rapide du service **Nordic UART Service (NUS)** avec filtrage matériel MAC strict par Whitelist.
+- **Interruption Matérielle ISR (`SW-WHL`)** : Comptage d'impulsions de roue filtré par anti-rebond microsecondé (`WHEEL_MIN_DELTA_US = 160000 µs`), calculant la vitesse instantanée ($v = \frac{C}{\Delta t}$) et la distance parcourue avec une précision chirurgicale.
+- **Gestion Énergétique Dynamique** : Plafonnement de la luminosité globale à **50 % à l'arrêt** (mode veille éco), avec rampe de montée progressive vers **100 % au roulage** (`ECO_RAMP_MS = 1800 ms`).
 
 ---
 
-### 1. 🏠 Écran d'Accueil (`Home` — Mode Portrait)
-
-L'écran principal de contrôle au repos et de préparation du vélo :
-
-* **En-tête Minimaliste Unifié** :
-  * Statut de connexion Bluetooth sous forme d'icône dynamique (en haut à gauche).
-  * Statut de verrouillage global du vélo sous forme d'icône cadenas (en haut à droite).
-* **Visuel Interactif du Vélo & Nuage *Dark Matter*** :
-  * Illustration géométrique vectorielle du vélo, réagissant en temps réel aux retours d'état de feux et de freins.
-  * **Nuage de particules *Dark Matter*** en arrière-plan : particule lente et compacte au repos déconnecté, s'animant en sphère 3D tournoyante lors de la connexion Bluetooth.
-  * Tap simple sur le vélo pour ouvrir le **Dashboard** ; appui long réservé à l'écran de veille.
-* **Panneau de Proximité RSSI** :
-  * Affiche la valeur RSSI directe et une estimation de distance approximative sous le vélo, même hors connexion active.
-* **Toggle Central de Verrouillage** :
-  * Bouton transversal unique `TAP TO UNLOCK` / `TAP TO LOCK` occupant les 2/4 centraux.
-  * Un appui maintenu de 2 secondes affiche temporairement les deux boutons séparés `LOCK` / `UNLOCK` pendant 2 secondes en cas de besoin spécifique.
-* **Barre Flottante des Presets** :
-  * Alignée au-dessus de la navigation inférieure : 4 boutons de presets textuels sans cadres, fondus sur un dégradé linéaire allant vers la transparence.
-
----
-
-### 2. 🖥️ Dashboard (`Cockpit Route` — Mode Paysage Immersif)
+## 📌 Cartographie Matérielle & Brochage (GPIO)
 
 > [!IMPORTANT]
-> L'écran **Dashboard** bascule automatiquement le smartphone en mode **Paysage Plein Écran (Landscape)** avec verrouillage d'orientation gauche/droite.
+> Les broches capteurs `GPIO 34, 35, 36, 39` de l'ESP32 sont des entrées seules (*Input Only*) sans résistances de tirage internes. L'installation de **résistances de pull-down physiques de 10 kΩ vers GND** (ou pull-up selon le câblage) est obligatoire pour garantir des états logiques francs au repos.
+
+### 1. Canaux RMT & Segments Virtuels LED (WS2815 / RGB)
+
+| Canal RMT | Broche GPIO | Ligne Physique | Segments Virtuels | Nombre de Pixels | Description & Rôle Visuel |
+| :--- | :---: | :--- | :--- | :---: | :--- |
+| **RMT CH0** | `GPIO 13` | `LIGNE-AV-L` | `GD-L` (0..6) <br> `FA-L` (7..24) | 25 px | Guidon Gauche (7 px) + Fourche AV Gauche (18 px). |
+| **RMT CH1** | `GPIO 14` | `LIGNE-AV-R` | `GD-D` (0..6) <br> `FA-D` (7..24) | 25 px | Guidon Droit (7 px, indexé ext$\to$int) + Fourche AV Droite (18 px). |
+| **RMT CH2** | `GPIO 22` | `HC-L` | `HC-L` (0..6) | 7 px | Gabarit latéral Haut Cadre Gauche. |
+| **RMT CH3** | `GPIO 25` | `LIGNE-HCR-SYS` | `HC-R` (0..6) <br> `SYS` (7..12) | 13 px | Haut Cadre Droit (7 px) + **SYS** (6 px : 5 px Jauge Vitesse + 1 px Témoin). |
+| **RMT CH4** | `GPIO 4` | `SCA` | `SCA` (0..3) | 4 px | Éclairage sous cadre avant / sol (Sol Blanc DRL). |
+| **RMT CH5** | `GPIO 2` | `SEL` | `SEL` (0..9) | 10 px | Barre lumineuse Sous Selle (Feu Stop additionnel). |
+| **RMT CH6** | `GPIO 32` | `LIGNE-AR-L` | `AR-L` (0..28) | 29 px | Chaîne Arrière Gauche (Descente + Sol + Tranche). |
+| **RMT CH7** | `GPIO 33` | `LIGNE-AR-R` | `AR-R` (0..28) | 29 px | Chaîne Arrière Droite (Descente + Sol + Tranche). |
+
+### 2. Sorties Haute Puissance PWM & Périphériques
+
+| Fonction | Broche GPIO | Type de Signal | État au Démarrage | Rôle Matériel |
+| :--- | :---: | :--- | :--- | :--- |
+| **HP-M** | `GPIO 18` | PWM LEDC | 100 % Stable | Phare principal guidon (MOSFET 12V). Nécessite Pull-Down 10 kΩ. |
+| **HP-C** | `GPIO 19` | PWM LEDC | 100 % Stable | Feu de croisement / Code fourche (MOSFET 12V). Nécessite Pull-Down 10 kΩ. |
+| **BUZ** | `GPIO 21` | PWM LEDC | 100 % Stable | Buzzer passif sur PCB centrale (bips de confirmation & tonalités). |
+| **EXT-12** | `GPIO 27` | TOR / Digital | Glitch Toléré | Port de charge 12V externe / Commande Sirène additionnelle. |
+| **RL-PWR**| `GPIO 23` | Digital Out | High (Active) | Relais auto-maintien de l'alimentation (*Self-Latch*). |
+
+### 3. Capteurs Système (Entrées)
+
+| Capteur | Broche GPIO | Type d'Entrée | Configuration | Rôle & Traitement Logiciel |
+| :--- | :---: | :--- | :--- | :--- |
+| **SW-BRK** | `GPIO 39` | Digital In (VN) | Interruption / Reed NO | Capteur de frein. Déclenche feu stop & freinage d'urgence. |
+| **SW-WHL** | `GPIO 35` | Interrupt ISR | Interruption FALLING / NO | Capteur RPM roue ($C = 2,196\text{ m}$). Calcul vitesse/distance. |
+| **SW-VIB** | `GPIO 34` | Digital In | Entrée Seule / NC Billes | Capteur de vibration. Détecte les mouvements/secousses. |
+
+> [!WARNING]
+> **Broches de Strapping (Boot)** : La broche `GPIO 2` (`SEL`) est une broche de boot critique de l'ESP32. Si le ruban LED la tire au niveau HAUT lors du démarrage, l'ESP32 basculera en mode flashage. Un pull-down externe de 10 kΩ garantit un boot normal.
+
+---
+
+## 🕹️ Machine à États du Firmware
+
+Le firmware s'articule autour d'un moteur d'états principal (`OperatingMode`) gérant la réactivité lumineuse et les modes d'utilisation :
 
 ```
-┌─────────────────────────────────────────────────────────────────────────────────┐
-│ [18:42:05]                      MAP ARRIÈRE-PLAN                               │
-│                                (Routes en Blanc)                                │
-│ 42.5 km/h  12.4 km                                                             │
-│                                                                                 │
-│                                                     [CODE]   [PHARES]   [ ◄ ]   │
-│ [ 🎵 Track Media ]    ( 🟢 HALO CLIGNO )            [OFF]    [INHIBE]   [ ■ ]   │
-│                       ( 🔴 HALO FREIN  )                                [ ► ]   │
-└─────────────────────────────────────────────────────────────────────────────────┘
+                        ┌────────────────────────┐
+                        │      MODE_NORMAL       │
+                        │ (Lighting/Blinkers/Brake│
+                        └──────────┬─────────────┘
+                                   │
+       ┌───────────────────────────┼───────────────────────────┐
+       ▼                           ▼                           ▼
+┌──────────────┐            ┌──────────────┐            ┌──────────────┐
+│ MODE_PRESET  │            │ MODE_LAUNCH_ │            │ MODE_INHIBIT │
+│ (P1,P2,P3,P4)│            │   CONTROL    │            │ (Stealth 0%) │
+└──────────────┘            └──────────────┘            └──────────────┘
 ```
 
-* **Cartographie Immersive Plein Écran (Google Maps Custom)** :
-  * Fond de carte stylisé en JSON personnalisé : routes tracées en blanc pur, zones de relief en gris sombre, aucun marqueur commercial ou bruit visuel.
-  * Flèche de géolocalisation centrée avec un angle d'inclinaison (*tilt*) immersif.
-* **HUD Télémétrie Tranche Gauche** :
-  * **Vitesse Instantanée** : Affichage géant en haut à gauche.
-  * **Odomètre & Horloge** : Affichés côte à côte juste en dessous.
-  * **Lecteur Média Système** : Widget multimédia intégré en bas à gauche.
-* **Halos Lumineux Périphériques** :
-  * **Clignotants** : Halos latéraux verts fluides avec effet *fade-in / fade-out* doux sur le bord gauche (`bl:l`) ou droit (`bl:r`).
-  * **Freinage** : Halo radial rouge éclatant en bas de l'écran avec transition douce lors du freinage physique (`break:true`).
-* **Colonne Éclairage & Signalisation** :
-  * Mode Code (`L:LOW`), Pleins Phares (`L:HIGH`), Éteint (`L:OFF`), Inhibition totale (`L:INHIBIT`).
-  * Clignotants : Flèche Gauche (`L:LEFT`), Bouton Arrêt (`L:STOP`), Flèche Droite (`L:RIGHT`).
+### 1. Mode Normal (`MODE_NORMAL`)
+- **Phares (`L:OFF`, `L:LOW`, `L:HIGH`)** :
+  - `L:OFF` : Phares coupés. Guidon `GD` et 1ère moitié des fourches `FA` éclairés en blanc neutre DRL.
+  - `L:LOW` : Feu de croisement (`HP-C`) allumé. 2nde moitié des fourches `FA` et haut cadre `HC` en ambre/orange gabarit.
+  - `L:HIGH` : Pleins phares (`HP-M` + `HP-C`) allumés. Éclairage du sol avant (`SCA`) actif en blanc pur.
+- **Clignotants Séquentiels Mazda Style (`L:LEFT`, `L:RIGHT`)** :
+  - Animation à cadence fixe (`BLINK_PERIOD_MS = 650 ms`) avec fondu dégressif inversé (*fade-out*).
+  - Le côté opposé au clignotant conserve strictly sa fonction initiale.
+  - **Auto-Cancel Adaptatif** : Désactivation automatique du clignotant dès réaccélération ($\Delta v \ge +10\text{ km/h}$ si $v_{\min} < 5\text{ km/h}$ ou $\Delta v \ge +5\text{ km/h}$ si $v_{\min} \ge 5\text{ km/h}$).
+- **Freinage d'Urgence** :
+  - Détection automatique d'une décélération brusque ($\ge 18\text{ km/h/s}$ depuis $v \ge 8\text{ km/h}$).
+  - Clignotement stroboscopique rapide ($110\text{ ms}$) du feu stop arrière et du segment selle `SEL` pendant $2,5\text{ secondes}$.
 
----
+### 2. Mode Inhibition (`L:INHIBIT`)
+- Extinction immédiate et totale de l'ensemble des rubans et des phares (furtivité nocturne).
+- Témoin système `SYS` : le tout dernier pixel clignote discrètement en rouge à faible intensité (`1/255`).
 
-### 3. 🎛️ Studio (`Launchpad 3x7 & Audio`)
-
-L'espace de contrôle musical et d'effets visuels avancés :
-
-* **Launchpad de Commandes 3x7** :
-  * Grille interactive de 21 boutons raccourcis.
-  * **Mode Édition (Icône engrenage en haut à droite)** : Transforme chaque bouton en champ de saisie textuel pour affecter n'importe quelle commande shell à la volée.
-* **Sliders de Couleur & Luminosité** :
-  * Slider continu `FULL BIKE COLOR` (émission continue du flux `C:COL:RRGGBB\n`).
-  * Slider continu `FULL BIKE BRIGHTNESS` (émission du flux `C:BRI:0..255\n`).
-
----
-
-### 4. ⚙️ Personnalisation (`Styles & Assistance`)
-
-* **Sélecteur de Style & Thème Global** :
-  * Choix du style d'interface : *High Contrast* (avec sélecteur de couleur d'accentuation) ou *Modern* (*Dark Smoked Frosted Glass*).
-  * Thèmes de couleurs : *Dark Pitch Black*, *Dark Cinnamon*, *Light*, *Light Cinnamon*, *Tron*.
-* **Configuration des Contacts de Sécurité** :
-  * 3 numéros d'urgence préenregistrés.
-  * Sélecteur de temporisation pour désactiver temporairement les appels automatiques (les appels manuels restent toujours actifs).
-  * Slider de sensibilité de la détection automatique.
-* **Rebindings par Catégorie** :
-  * Éditeur de commandes pour l'ensemble des boutons de l'application.
-
----
-
-### 5. 💻 Dev Tools (`Terminal & Port Série`)
-
-* **Configuration Bluetooth GATT** : Saisie de l'adresse MAC de l'ESP32 avec bouton `UPDATE` et switch `AUTO CONNECT`.
-* **Terminal Port Série TX/RX** :
-  * Historique d'échanges défilant en temps réel, distinguant les envois (TX) et réceptions (RX).
-  * Champ de saisie brute avec **ajout automatique du `\n`** lors de l'envoi.
-
----
-
-## ⚡ Protocole de Communication Série / BLE
-
-> [!CAUTION]
-> **Règle d'or du protocole** : Toutes les trames échangées entre l'application mobile et le vélo doivent impérativement se terminer par le délimiteur `\n`. L'application gère l'ajout automatique de `\n` sur chaque commande émise.
-
-### 📤 Commandes Émises (App ➔ ESP32)
-
-| Catégorie | Commande Shell TX | Description & Action sur le Vélo |
-| :--- | :--- | :--- |
-| **Sécurité (`S:`)** | `S:LOCK\n` | Verrouille le vélo et arme l'alarme antivol. |
-| | `S:UNLOCK\n` | Déverrouille le vélo et restaure l'éclairage standard. |
-| | `S:TOGLOCK\n` | Bascule l'état de verrouillage (Toggle). |
-| | `S:ARM_ON\n` | Déclenche la sirène d'alarme sonore. |
-| | `S:ARM_OFF\n` | Coupe la sirène d'alarme. |
-| **Lumière (`L:`)** | `L:OFF\n` | Éteint l'éclairage principal. |
-| | `L:LOW\n` | Active les feux de croisement (Code). |
-| | `L:HIGH\n` | Active les pleins phares + projecteur de sol. |
-| | `L:INHIBIT\n` | Mode furtif / inhibition totale (extinction totale, stop coupé). |
-| | `L:LEFT\n` | Enclenche le clignotant gauche (cadence 650 ms, style Mazda). |
-| | `L:RIGHT\n` | Enclenche le clignotant droit. |
-| | `L:STOP\n` | Désactive les clignotants. |
-| **Custom (`C:`)** | `C:COL:RRGGBB\n` | Définit la couleur RVB globale en hexadécimal (ex: `C:COL:FF0055\n`). |
-| | `C:BRI:VAL\n` | Ajuste la luminosité globale (0 à 255, ex: `C:BRI:200\n`). |
-| | `C:P1\n` à `C:P4\n` | Exécute les Presets thématiques 1 à 4 (*Cyberpunk*, *Tron*, *Noël*, *Stroboscope*). |
-| | `C:N\n` | Quitte le preset actif et revient au Mode Normal. |
-| | `C:LC\n` | Enclenche le mode *Launch Control* (chronomètre 0-40 km/h). |
-| **Musique (`M:`)** | `A\n`, `a\n`, `B\n`, `b\n`, `C\n`, `c\n` | Déclencheurs de battements rythmiques (Bass/Mid/High). |
-| **Horloge (`Clo:`)** | `Clo:<timestamp>\n` | Synchronise l'horodatage Unix du téléphone vers le vélo. |
-
----
-
-### 📥 Données Reçues en Arrière-Plan (ESP32 ➔ App)
-
-| Clé / Trame RX | Type | Effet dans l'Application Mobile |
-| :--- | :--- | :--- |
-| `speed:<valeur>\n` | Float | Actualise la vitesse instantanée sur le Dashboard (km/h). |
-| `distance:<valeur>\n` | Float | Actualise le compteur kilométrique total (km). |
-| `lock:true\n` / `lock:false\n` | Bool | Synchronise le cadenas et le bouton toggle de verrouillage. |
-| `light:true\n` / `light:false\n` | Bool | Met à jour l'indicateur visuel des phares. |
-| `break:true\n` / `break:false\n` | Bool | Active / désactive l'animation du feu stop et le halo rouge du Dashboard. |
-| `bl:l\n` / `bl:r\n` / `bl:false\n` | String | Active / désactive les halos clignotants verts latéraux. |
-| `lastalarme:<valeur>\n` | String | Affiche le temps écoulé depuis la dernière alerte dans les réglages. |
-| `typealarme:<vib/break/whe>\n` | String | Affiche la cause d'origine de la dernière alerte antivol. |
-
----
+### 3. Presets Personnalisés (`C:P1` à `C:P4`)
 
 <details>
-<summary><b>🔍 Exemple de Code : Parsing Ligne par Ligne du Flux BLE en Dart</b></summary>
+<summary><b>🔍 Détail des Presets Thématiques (Cliquer pour dérouler)</b></summary>
 
-```dart
-// Service de parsing du flux série Bluetooth sous Flutter
-void parseBleIncomingStream(String rawChunk) {
-  _buffer += rawChunk;
-  
-  while (_buffer.contains('\n')) {
-    int newlineIndex = _buffer.indexOf('\n');
-    String line = _buffer.substring(0, newlineIndex).replaceAll('\r', '').trim();
-    _buffer = _buffer.substring(newlineIndex + 1);
-    
-    if (line.isEmpty) continue;
-    
-    // Log dans le terminal Dev
-    devLogStream.add('RX ◄── $line');
-    
-    // Parsing des clés du protocole
-    if (line.startsWith('speed:')) {
-      double speed = double.tryParse(line.substring(6)) ?? 0.0;
-      speedNotifier.value = speed;
-    } else if (line.startsWith('distance:')) {
-      double dist = double.tryParse(line.substring(9)) ?? 0.0;
-      distanceNotifier.value = dist;
-    } else if (line == 'lock:true') {
-      isLockedNotifier.value = true;
-    } else if (line == 'lock:false') {
-      isLockedNotifier.value = false;
-    } else if (line == 'break:true') {
-      isBrakingNotifier.value = true;
-    } else if (line == 'break:false') {
-      isBrakingNotifier.value = false;
-    }
-  }
-}
+- **Preset 1 (`C:P1`) — Cyberpunk** :
+  - Animation de respiration (*breathing*) continue entre Vert (`#00F03C`) et Violet (`#AF00FF`).
+  - Défilement symétrique alterné partant du centre de la selle (`SEL`) vers les extrémités.
+- **Preset 2 (`C:P2`) — Tron Rouge & Point Fixe Physico-Temporel** :
+  - Trait rouge lumineux de 4 pixels suivi d'une traînée dégradée vers le noir absolu sur 6 pixels.
+  - Durée de transit $t = \frac{d}{v}$ recalculée dynamiquement à chaque impulsion de roue ($d = 1,50\text{ m}$) pour ancrer l'effet visuellement dans le décor par rapport au sol.
+- **Preset 3 (`C:P3`) — Noël Réactif** :
+  - Fond vert terne à 10 % d'intensité. Éclats lumineux saturés espacés de 3 pixels générés lors des secousses capteur (`SW-VIB` < 2/s) avec fondu décroissant sur 1 s.
+- **Preset 4 (`C:P4`) — Stroboscope Blanc** :
+  - Stroboscope blanc haute fréquence (~5 Hz) sur l'ensemble du châssis. Le segment `SYS` reste réservé à la vitesse.
+
+> **Sortie de Preset** : La commande `C:N` interrompt immédiatement le preset actif et rétablit le Mode Normal.
+</details>
+
+### 4. Mode Launch Control (`C:LC`)
+- **Sélection Target** : Choix de la vitesse cible (10, 20, 30 ou 40 km/h) par appuis courts sur le frein `SW-BRK` (affiché sur les 4 premiers pixels de `SYS`).
+- **Armement & Départ** : Maintien du frein 1 s (validation `SYS` vert), 1er relâchement (prêt), 2e relâchement (départ du chrono et animation *Hyper-Vitesse* en défilement blanc vers l'arrière).
+- **Résultat** : Dès la vitesse cible atteinte, envoi du temps écoulé au format `speed:X.Xs\n` pendant 5 secondes, puis retour automatique au Mode Normal après arrêt complet du vélo.
+
+### 5. Raccourci Matériel de Déverrouillage
+- **Séquence** : `<2x Appuis Frein>` $\to$ `<4x Tours Roue>` $\to$ `<3x Appuis Frein>` en moins de **10 secondes**.
+- **Effet** : Force le déverrouillage permanent du système et illumine l'intégralité du vélo en **Vert fixe pendant 5 secondes** (prioritaire sur `L:INHIBIT`).
+
+---
+
+## 📡 Protocole de Communication Série / BLE UART
+
+Le protocole repose sur des trames au format texte UTF-8 clôturées par un saut de ligne obligatoire `\n`.
+
+### 1. Commandes Entrantes (App / USB ➔ ESP32)
+
+| Commande TX | Action & Description | Réponse RX Associée |
+| :--- | :--- | :--- |
+| `L:OFF\n` | Éteint l'éclairage principal (mode feux de jour DRL). | `light:false\n` |
+| `L:LOW\n` | Feux de croisement (Code `HP-C` actif). | `light:true\n` |
+| `L:HIGH\n` | Pleins phares (`HP-M` + `HP-C` + Sol `SCA` blanc). | `light:true\n` |
+| `L:INHIBIT\n` | Inhibition totale furtive. | `inhibit:true\n` |
+| `L:LEFT\n` | Enclenche le clignotant gauche. | `bl:l\n` |
+| `L:RIGHT\n` | Enclenche le clignotant droit. | `bl:r\n` |
+| `L:STOP\n` | Arrête le clignotant actif. | `bl:false\n` |
+| `C:COL:RRGGBB\n` | Applique une couleur hexadécimale personnalisée. | `col:ok\n` |
+| `C:BRI:0..255\n` | Règle l'intensité lumineuse globale. | `bri:ok\n` |
+| `C:P1\n` .. `C:P4\n` | Active l'un des presets thématiques (1 à 4). | `preset:N\n` |
+| `C:N\n` | Quitte le preset actif et revient au Mode Normal. | `mode:normal\n` |
+| `C:LC\n` | Initie le mode Launch Control. | `mode:lc\n` |
+| `S:LOCK\n` / `S:UNLOCK\n` | Verrouille / Déverrouille les accès. | `lock:true\n` / `lock:false\n` |
+| `Clo:timestamp\n` | Synchronise l'horloge interne de l'ESP32. | `clock:ok\n` |
+
+### 2. Télémétrie en Temps Réel (ESP32 ➔ App / USB)
+
+```text
+speed:24.5\n         --> Vitesse instantanée calculée en km/h (émet toutes les 2 s)
+distance:12.80\n     --> Distance totale odométrique en km
+break:true\n         --> Événement temps réel d'appui sur le frein SW-BRK
+break:false\n        --> Événement temps réel de relâchement du frein
 ```
+
+<details>
+<summary><b>🔒 Whitelist Matérielle NimBLE (Cliquer pour dérouler)</b></summary>
+
+Le contrôleur BLE valide l'adresse MAC du périphérique client dès la poignée de main Bluetooth. Les adresses autorisées sont déclarées dans la liste blanche statique :
+
+```cpp
+static const char* WHITELIST_MACS[] = {
+  "94:E1:29:D3:4A:FD",
+  "CC:DB:A7:4A:CB:6E"
+};
+```
+Toute tentative de connexion depuis un appareil non répertorié est immédiatement rejetée au niveau de la pile `NimBLEServerCallbacks::onConnect()`.
 </details>
 
 ---
 
-## 🚨 Dispositif d'Assistance & Sécurité
+## 📦 Compilation & Flashage
 
-> [!WARNING]
-> L'application intègre un protocole de protection active du cycliste à double niveau :
+### Dépendances Requises
+- **Arduino IDE 2.x** ou **PlatformIO** (VS Code).
+- **ESP32 Board Package** v3.x.x.
+- Bibliothèques C++ :
+  - `FastLED` (v3.6.0+)
+  - `NimBLE-Arduino` (v1.4.0+)
 
-1. **Procédure d'Assistance Manuelle (Bouton STOP du Dashboard)** :
-   * Appui maintenu de <kbd>2 secondes</kbd> sur `STOP` ➔ Le bouton devient rouge `EMERGENCY`.
-   * Appui maintenu supplémentaire de <kbd>2 secondes</kbd> ➔ Ouverture d'un écran plein écran rouge listant les 3 numéros préenregistrés.
-   * Clic direct sur les numéros 1 et 2 ; appui long de 2 s requis pour le numéro 3.
+### Checklist de Flashage
 
-2. **Détection d'Écartement & Décélération** :
-   * Comparaison en temps réel de la vitesse GPS du smartphone ($> 10 \text{ km/h}$) et de la vitesse transmise par la roue du vélo.
-   * En cas de chute brutale de la vitesse GPS par rapport à la roue :
-     * Déclenchement d'un **compte à rebours visuel et sonore de 5 secondes**.
-     * Si l'utilisateur n'annule pas manuellement avant la fin des 5 secondes, l'application lance automatiquement l'appel téléphonique vers le **1er numéro préenregistré**.
-
----
-
-## 🚀 Installation & Démarrage Rapide
-
-### Prérequis
-* Flutter SDK `>= 3.19.0`
-* Dart SDK `>= 3.3.0`
-* Android Studio / VS Code avec extension Flutter.
-* Smartphone Android fonctionnant sous **Android 5.0 (API 21) ou plus récent** avec Bluetooth activé.
-
-### Étapes de Compilation
-
-1. **Cloner le dépôt Git** :
-   ```bash
-   git clone <url-du-depot-bikonect-flutter>
-   cd bikonect-flutter
-   ```
-
-2. **Installer les dépendances Flutter** :
-   ```bash
-   flutter pub get
-   ```
-
-3. **Brancher votre smartphone Android en USB (mode Débogage ADB)** et vérifier la détection :
-   ```bash
-   flutter devices
-   ```
-
-4. **Lancer l'application en mode Release** :
-   ```bash
-   flutter run --release
-   ```
-
----
-
-## 📋 Feuille de Route (Roadmap)
-
-- [x] Architecture 3 onglets principaux + écran Dashboard Paysage Immersif.
-- [x] Protocole de communication série BLE complet avec délimiteur `\n`.
-- [x] Thèmes graphiques interchangeables (*High Contrast*, *Modern Dark Smoked Glass*, *Tron*).
-- [x] Intégration de la carte vectorielle Google Maps plein écran avec calque de routes blanches.
-- [x] Studio Launchpad 3x7 éditable avec sauvegarde locale des commandes.
-- [x] Dispositif d'assistance manuel (escalade 2s + 2s) et détection automatique.
-- [ ] Prise en charge d'un écran de veille personnalisé lors du maintien sur l'icône vélo.
-- [ ] Synchronisation des parcours GPX et exportation Strava.
+- Sélectionner le type de carte : `ESP32 Dev Module`.
+- Partition Scheme : `Huge APP (3MB No OTA/1MB SPIFFS)`.
+- CPU Frequency : `240MHz (WiFi/BT)`.
+- Vitesse du port série : `115200 baud`.
 
 ---
 
 ## 📄 Licence
 
-Ce projet est distribué sous licence **MIT**. Vous êtes libre de réutiliser, modifier et distribuer le code selon vos besoins.
+Ce projet est distribué sous licence **MIT**. Vous êtes libre de le réutiliser, modifier et distribuer pour vos propres projets de véhicules open-hardware.
