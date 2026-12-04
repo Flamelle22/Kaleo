@@ -1,33 +1,30 @@
 #include <Arduino.h>
 #include <FastLED.h>
-#include <BLEDevice.h>
-#include <BLEServer.h>
-#include <BLEUtils.h>
-#include <BLE2902.h>
-#include "esp_bt.h"
-#include "esp_bt_main.h"
-#include "esp_gap_bt_api.h"
-#include <math.h>
+#include <NimBLEDevice.h>
+#include "BluetoothSerial.h"
+
+#if !defined(CONFIG_BT_ENABLED) || !defined(CONFIG_BLUEDROID_ENABLED)
+#error "Le Bluetooth n'est pas activé sur cet ESP32."
+#endif
 
 // =========================================================================
-// 1. CONFIGURATION MATÉRIELLE : SEGMENTS SELON Bikaleo pinout (Pins & Segments)
+// 1. CONFIGURATION MATÉRIELLE : SEGMENTS (Bikaleo pinout)
 // =========================================================================
-#define PX_GD_L         7   // Guidon Gauche (centre > extérieur) : index 0..6
-#define PX_FA_L         18  // Fourche AV Gauche (haut > bas)     : index 7..24
-#define PX_GD_R         7   // Guidon Droit (extérieur > centre)  : index 0..6
-#define PX_FA_R         18  // Fourche AV Droite (haut > bas)     : index 7..24
+#define PX_GD_L         7   // Guidon Gauche (centre > extérieur)
+#define PX_FA_L         18  // Fourche AV Gauche
+#define PX_GD_R         7   // Guidon Droit (extérieur > centre)
+#define PX_FA_R         18  // Fourche AV Droite
 
-#define PX_HC_L         7   // Haut Cadre Gauche (haut > bas)
-#define PX_HC_R         7   // Haut Cadre Droit (haut > bas)      : index 0..6
-#define PX_SYS          6   // Témoin Système (guidon > selle)    : index 7..12
+#define PX_HC_L         7   // Haut Cadre Gauche
+#define PX_HC_R         7   // Haut Cadre Droit
+#define PX_SYS          6   // Témoin Système (SYS)
 
-#define PX_SCA          4   // Sous Cadre Avant Sol (variable, 4 px par défaut)
-#define PX_SEL          10  // Sous Selle (gauche > droite)
+#define PX_SCA          4   // Sous Cadre Avant Sol
+#define PX_SEL          10  // Sous Selle (SEL)
 
-#define PX_AR_L         29  // Descente montant arrière gauche (haut > bas)
-#define PX_AR_R         29  // Descente montant arrière droit (haut > bas)
+#define PX_AR_L         29  // Arrière Gauche
+#define PX_AR_R         29  // Arrière Droit
 
-// --- Totaux par canal RMT ---
 #define TOTAL_AV_L      (PX_GD_L + PX_FA_L)
 #define TOTAL_AV_R      (PX_GD_R + PX_FA_R)
 #define TOTAL_HC_L      (PX_HC_L)
@@ -38,73 +35,45 @@
 #define TOTAL_AR_R      (PX_AR_R)
 
 // =========================================================================
-// 2. BROCHAGE HARDWARE (GPIO) — Bikaleo pinout
+// 2. BROCHAGE HARDWARE (GPIO)
 // =========================================================================
-#define PIN_RMT_AV_L    13  // LIGNE-AV-L (GD-L + FA-L)
-#define PIN_RMT_AV_R    14  // LIGNE-AV-R (GD-D + FA-D)
-#define PIN_RMT_HC_L    22  // HC-L
-#define PIN_RMT_HCR_SYS 25  // HCR-SYS (HC-R + SYS)
-#define PIN_RMT_SCA     4   // SCA (Sous Cadre Avant Sol)
-#define PIN_RMT_SEL     2   // SEL (Sous Selle Gabarit)
-#define PIN_RMT_AR_L    32  // LIGNE-AR-L
-#define PIN_RMT_AR_R    33  // LIGNE-AR-R
+#define PIN_RMT_AV_L    13
+#define PIN_RMT_AV_R    14
+#define PIN_RMT_HC_L    22
+#define PIN_RMT_HCR_SYS 25
+#define PIN_RMT_SCA     4
+#define PIN_RMT_SEL     2
+#define PIN_RMT_AR_L    32
+#define PIN_RMT_AR_R    33
 
-#define PIN_HP_M        18  // Phare principal guidon (Front hpm-)
-#define PIN_HP_C        19  // Feu de code guidon/fourche (Front hpc-)
-#define PIN_BUZ         21  // Buzzer passif (Sur PCB centrale)
+#define PIN_HP_M        18  // Phare principal guidon
+#define PIN_HP_C        19  // Feu de code
+#define PIN_BUZ         21  // Buzzer passif (PWM)
 
-#define PIN_SW_BRK      39  // Capteur Frein Reed NO (GPIO 39 / VN)
-#define PIN_SW_WHL      35  // Capteur Roue RPM Reed NO
-#define PIN_SW_VIB      34  // Capteur passif Vibration Billes (NC / fronts)
+#define PIN_SW_BRK      39  // Frein (Reed NO)
+#define PIN_SW_WHL      35  // Roue (Reed NO)
+#define PIN_SW_VIB      34  // Vibration (capteur à billes)
 
 // =========================================================================
-// 3. CONSTANTES, LEDS & UUIDs BLE UART
+// 3. CONSTANTES, LEDS & BLUETOOTH
 // =========================================================================
-#define LED_TYPE            WS2815
-#define COLOR_ORDER         RGB
-#define WHEEL_CIRC_M        2.196f    // Roue 27.5"
-#define MAX_SPEED_KMH       40.0f
-#define MIN_VALID_SPEED_KMH 2.0f      // Sous 2.0 km/h : vitesse forcée à 0.0 km/h
-#define SYS_MAX_BRIGHT      128       // Luminosité max SYS (50%)
-#define BLE_DEVICE_NAME     "Bikonect_Bike"
+#define LED_TYPE          WS2815
+#define COLOR_ORDER       RGB
+#define WHEEL_CIRC_M      2.196f    // Roue 27.5"
+#define MAX_SPEED_KMH     40.0f
+#define SYS_MAX_BRIGHT    128
+#define BLE_DEVICE_NAME   "Bikonect_Bike"
 
-// Frein Reed NO : 1 = actif HIGH, 0 = actif LOW
-#define BRAKE_ACTIVE_HIGH   1
+#define BRAKE_ACTIVE_HIGH 1
+#define BUZ_FREQ_CONFIRM  2400
+#define BUZ_PWM_RES_BITS  8
 
-// Anti-rebond roue : 160 ms (~49.4 km/h max sur 27.5")
-const unsigned long WHEEL_MIN_DELTA_US     = 160000UL;
-// Cadence clignotants (650 ms par cycle, fade-out inversé style Mazda)
-const unsigned long BLINK_PERIOD_MS        = 650;
-// Économie d'énergie & fade-out SCA
-const unsigned long ECO_RAMP_MS            = 1800;
-const unsigned long SCA_FADEOUT_MS         = 3500;
-// Distance avant -> arrière pour Tron (C:P2)
-const float TRON_DISTANCE_M                = 1.50f;
-// Anti-rebond frein
-const unsigned long BRAKE_DEBOUNCE_MS      = 35;
+const unsigned long BLINK_PERIOD_MS   = 650;
+const unsigned long ECO_RAMP_MS       = 1800;
+const unsigned long SCA_FADEOUT_MS    = 3500;
+const float TRON_DISTANCE_M           = 1.50f;
+const unsigned long BRAKE_DEBOUNCE_MS = 35;
 
-// Cheat code : 2 freins -> 4 tours de roue -> 3 freins en < 10 000 ms
-const unsigned long CHEAT_WINDOW_MS        = 10000UL;
-const unsigned long CHEAT_GREEN_MS         = 5000UL;
-
-// Proximité montre en Bluetooth Classic BR/EDR (78:02:B7:19:42:79)
-const uint8_t TARGET_WATCH_BDA[6]          = {0x78, 0x02, 0xB7, 0x19, 0x42, 0x79};
-const int PROX_RSSI_THRESHOLD_DBM          = -75;
-const float PROX_TX_POWER_1M_DBM           = -58.0f;
-const float PROX_PATH_LOSS_N               = 2.2f;
-const float PROX_AWAY_DIST_M               = 10.0f;
-
-// Économie d'énergie : intervalles adaptatifs de découverte BR/EDR
-const unsigned long BT_SCAN_IDLE_NEVER_MS   = 12000UL;
-const unsigned long BT_SCAN_IN_RANGE_MS     = 6000UL;
-const unsigned long BT_SCAN_ROLLING_LOST_MS = 2500UL;
-const unsigned long BT_SCAN_STOPPED_LOST_MS = 10000UL;
-
-// Cadence anti-spam des rapports périodiques (USB + BLE)
-const unsigned long TELEMETRY_INTERVAL_MS    = 2000UL;
-const unsigned long WATCH_REPORT_INTERVAL_MS = 4000UL;
-
-// UUIDs BLE (Nordic UART Service)
 #define SERVICE_UUID      "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
 #define CHAR_RX_UUID      "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"
 #define CHAR_TX_UUID      "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
@@ -118,10 +87,24 @@ CRGB leds_SEL[TOTAL_SEL];
 CRGB leds_AR_L[TOTAL_AR_L];
 CRGB leds_AR_R[TOTAL_AR_R];
 
-BLEServer* pServer = nullptr;
-BLECharacteristic* pTxChar = nullptr;
-BLECharacteristic* pRxChar = nullptr;
+NimBLEServer* pServer = nullptr;
+NimBLECharacteristic* pTxChar = nullptr;
+NimBLECharacteristic* pRxChar = nullptr;
 volatile bool bleConnected = false;
+
+// --- Proximité montre (base conservée telle quelle) ---
+BluetoothSerial SerialBT;
+const char* TARGET_MAC = "78:02:b7:19:42:79";
+int targetRssi = -127;
+bool targetFound = false;
+portMUX_TYPE rssiMux = portMUX_INITIALIZER_UNLOCKED;
+
+String normMac(const char* raw) {
+  String s(raw);
+  s.toLowerCase();
+  s.trim();
+  return s;
+}
 
 // =========================================================================
 // 4. ÉTATS GLOBAUX
@@ -131,43 +114,40 @@ enum OperatingMode {
   MODE_PRESET1,
   MODE_PRESET2,
   MODE_PRESET3,
-  MODE_PRESET4
+  MODE_PRESET4,
+  MODE_LAUNCH_CONTROL
 };
 
 enum LightMode { LIGHT_OFF, LIGHT_LOW, LIGHT_HIGH, LIGHT_INHIBIT };
 enum BlinkerState { BLINK_NONE, BLINK_LEFT, BLINK_RIGHT };
 
-enum CheatStep {
-  CHEAT_WAIT_BRAKE_1,
-  CHEAT_WAIT_WHEEL_4,
-  CHEAT_WAIT_BRAKE_2
+enum LaunchControlState {
+  LC_SELECT_TARGET,
+  LC_VALIDATING_HOLD,
+  LC_PREP_READY,
+  LC_SECOND_HOLD,
+  LC_RUNNING_TIMER,
+  LC_FINISHED_ROLLING
 };
 
 OperatingMode currentOpMode = MODE_NORMAL;
 LightMode currentLightMode = LIGHT_OFF;
 BlinkerState currentBlinker = BLINK_NONE;
+LaunchControlState lcState = LC_SELECT_TARGET;
 
-bool bikeUnlocked = true;
-bool permanentUnlockActive = false;
-unsigned long cheatGreenUntilMs = 0;
-CheatStep cheatStep = CHEAT_WAIT_BRAKE_1;
-unsigned long cheatWindowStartMs = 0;
-int cheatBrakeCount = 0;
-int cheatWheelCount = 0;
-
-// Custom / Couleur / Luminosité
 uint8_t customBrightness = 255;
 CRGB customColor = CRGB(255, 110, 0);
 bool useCustomColor = false;
+uint8_t musicPulseLevel = 0;
+uint8_t musicEffectType = 1;
 
-// Frein & Freinage d'urgence
+// Frein & clignotants
+bool rawBrakeReading = false;
 bool lastRawBrakeReading = false;
 unsigned long lastBrakeDebounceMs = 0;
 bool isBraking = false;
 bool lastBrakeState = false;
-unsigned long emergencyBrakeUntilMs = 0;
 
-// Clignotants & arrêt auto adaptatif
 unsigned long lastBlinkCycle = 0;
 float blinkMinSpeedKmh = 0.0f;
 
@@ -178,10 +158,7 @@ volatile unsigned long totalWheelRevs = 0;
 volatile bool newWheelPulse = false;
 
 float currentSpeedKmh = 0.0f;
-float filteredSpeedKmh = 0.0f;
 float totalDistanceKm = 0.0f;
-float prevSpeedSampleKmh = 0.0f;
-unsigned long prevSpeedSampleMs = 0;
 
 bool hasEverRolled = false;
 bool isRolling = false;
@@ -201,7 +178,7 @@ struct XmasDot {
   CRGB color;
   unsigned long startMs;
 };
-#define MAX_XMAS_DOTS 48
+#define MAX_XMAS_DOTS 36
 XmasDot xmasDots[MAX_XMAS_DOTS];
 unsigned long vibChangeTimes[16];
 uint8_t vibChangeHead = 0;
@@ -209,23 +186,17 @@ int lastVibPinState = HIGH;
 float xmasScrollPos = 0.0f;
 unsigned long lastXmasAnimMs = 0;
 
-// Proximité montre BR/EDR (78:02:B7:19:42:79)
-volatile bool btDiscoveryRunning = false;
-volatile bool watchEverDetected = false;
-volatile bool watchDetectedThisScan = false;
-volatile bool watchInRange = false;
-volatile int lastWatchRssi = 0;
-volatile unsigned long lastWatchSeenMs = 0;
-volatile bool watchStateDirty = false;
+// Launch Control (C:LC)
+unsigned long lcEnterMs = 0;
+int lcTargetSpeedKmh = 40;
+unsigned long lcBrakePressStartMs = 0;
+unsigned long lcTimerStartMs = 0;
+float lcRecordedSec = 0.0f;
+bool lcShowingResult = false;
+unsigned long lcResultShowUntilMs = 0;
 
-bool lastReportedWatchInRange = false;
-float estimatedWatchDistanceM = -1.0f;
-unsigned long lastBtScanStartMs = 0;
-unsigned long lastWatchReportMs = 0;
-float distWithoutWatchM = 0.0f;
-bool watchAwaySysAlertActive = false;
-unsigned long watchAwaySysStartMs = 0;
-const unsigned long WATCH_AWAY_SYS_DURATION_MS = 5000;
+// Buzzer passif non bloquant
+unsigned long buzToneStopMillis = 0;
 
 // Télémétrie & Horloge
 unsigned long lastTelemetryFast = 0;
@@ -237,12 +208,30 @@ portMUX_TYPE bleMux = portMUX_INITIALIZER_UNLOCKED;
 String usbBuffer = "";
 
 // =========================================================================
-// 5. INTERRUPTIONS CAPTEURS (ISR)
+// 5. BUZZER PASSIF (PWM) & ISR ROUE
 // =========================================================================
+void playPassiveBuzzer(uint32_t freqHz, unsigned long durationMs) {
+  ledcWriteTone(PIN_BUZ, freqHz);
+  ledcWrite(PIN_BUZ, 128);
+  buzToneStopMillis = millis() + durationMs;
+}
+
+void stopPassiveBuzzer() {
+  ledcWriteTone(PIN_BUZ, 0);
+  ledcWrite(PIN_BUZ, 0);
+  buzToneStopMillis = 0;
+}
+
+void updatePassiveBuzzer() {
+  if (buzToneStopMillis > 0 && millis() >= buzToneStopMillis) {
+    stopPassiveBuzzer();
+  }
+}
+
 void IRAM_ATTR onWheelPulse() {
   unsigned long now = micros();
   unsigned long delta = now - lastWheelPulseMicros;
-  if (lastWheelPulseMicros == 0 || delta >= WHEEL_MIN_DELTA_US) {
+  if (delta > 30000) {
     wheelDeltaMicros = delta;
     lastWheelPulseMicros = now;
     totalWheelRevs++;
@@ -251,314 +240,192 @@ void IRAM_ATTR onWheelPulse() {
 }
 
 // =========================================================================
-// 6. ÉMISSION SYSTÉMATIQUE AVEC '\n' SUR USB + BLE (SANS SPAM)
+// 6. TÂCHE SCAN PROXIMITÉ (BASE CONSERVÉE SANS MODIFICATION)
 // =========================================================================
-void sendLineBoth(const String& payload) {
-  String out = payload;
+void proximityScanTask(void* pvParameters) {
+  (void)pvParameters;
+  for (;;) {
+    bool foundLocal = false;
+    int rssiLocal = -127;
+
+    BTScanResults* results = SerialBT.discover(5000);
+    if (results) {
+      for (int i = 0; i < results->getCount(); i++) {
+        BTAdvertisedDevice* dev = results->getDevice(i);
+        if (normMac(dev->getAddress().toString().c_str()) == TARGET_MAC) {
+          rssiLocal = dev->getRSSI();
+          foundLocal = true;
+          break;
+        }
+      }
+      SerialBT.discoverClear();
+    }
+
+    portENTER_CRITICAL(&rssiMux);
+    targetFound = foundLocal;
+    targetRssi = rssiLocal;
+    portEXIT_CRITICAL(&rssiMux);
+
+    if (foundLocal) {
+      Serial.printf("MAC %s | RSSI: %d dBm\n", TARGET_MAC, rssiLocal);
+    } else {
+      Serial.printf("MAC %s | RSSI: non trouve\n", TARGET_MAC);
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(200));
+  }
+}
+
+// =========================================================================
+// 7. ÉMISSION AVEC '\n' (USB + NIMBLE TX NOTIFY)
+// =========================================================================
+void sendFrame(const String& frameBody) {
+  String out = frameBody;
   if (!out.endsWith("\n")) {
     out += "\n";
   }
   Serial.print(out);
   if (bleConnected && pTxChar != nullptr) {
-    pTxChar->setValue((uint8_t*)out.c_str(), out.length());
+    pTxChar->setValue((const uint8_t*)out.c_str(), out.length());
     pTxChar->notify();
   }
 }
 
-void sendEventBoth(const String& tag, const String& msg) {
-  sendLineBoth("[" + tag + "] " + msg);
+void logDebug(const String& tag, const String& msg) {
+  Serial.println("[" + tag + "] " + msg);
 }
 
 // =========================================================================
-// 7. CHEAT CODE : 2 FREINS -> 4 TOURS ROUE -> 3 FREINS (< 10s)
+// 8. NIMBLE CALLBACKS & INITIALISATION
 // =========================================================================
-void resetCheatSequence() {
-  cheatStep = CHEAT_WAIT_BRAKE_1;
-  cheatWindowStartMs = 0;
-  cheatBrakeCount = 0;
-  cheatWheelCount = 0;
-}
-
-void triggerPermanentUnlockCheat(unsigned long nowMs) {
-  permanentUnlockActive = true;
-  bikeUnlocked = true;
-  watchAwaySysAlertActive = false;
-  distWithoutWatchM = 0.0f;
-  cheatGreenUntilMs = nowMs + CHEAT_GREEN_MS;
-  resetCheatSequence();
-  if (btDiscoveryRunning) {
-    esp_bt_gap_cancel_discovery();
-  }
-  sendLineBoth("unlock:perm");
-  sendLineBoth("lock:false");
-  sendEventBoth("CHEAT", "Déverrouillage permanent activé (5s vert)");
-}
-
-void onCheatBrakePress(unsigned long nowMs) {
-  if (permanentUnlockActive) return;
-
-  if (cheatWindowStartMs > 0 && (nowMs - cheatWindowStartMs) >= CHEAT_WINDOW_MS) {
-    resetCheatSequence();
-  }
-
-  if (cheatStep == CHEAT_WAIT_BRAKE_1) {
-    if (cheatBrakeCount == 0) {
-      cheatWindowStartMs = nowMs;
-    }
-    cheatBrakeCount++;
-    if (cheatBrakeCount >= 2) {
-      cheatStep = CHEAT_WAIT_WHEEL_4;
-      cheatWheelCount = 0;
-    }
-  } else if (cheatStep == CHEAT_WAIT_BRAKE_2) {
-    cheatBrakeCount++;
-    if (cheatBrakeCount >= 3 && (nowMs - cheatWindowStartMs) < CHEAT_WINDOW_MS) {
-      triggerPermanentUnlockCheat(nowMs);
-    }
-  }
-}
-
-void onCheatWheelRev(unsigned long nowMs) {
-  if (permanentUnlockActive) return;
-  if (cheatStep != CHEAT_WAIT_WHEEL_4) return;
-
-  if (cheatWindowStartMs > 0 && (nowMs - cheatWindowStartMs) >= CHEAT_WINDOW_MS) {
-    resetCheatSequence();
-    return;
-  }
-
-  cheatWheelCount++;
-  if (cheatWheelCount >= 4) {
-    cheatStep = CHEAT_WAIT_BRAKE_2;
-    cheatBrakeCount = 0;
-  }
-}
-
-// =========================================================================
-// 8. DÉCOUVERTE BLUETOOTH CLASSIC (BR/EDR) ÉCONOME EN ÉNERGIE
-// =========================================================================
-float estimateDistanceFromRssi(int rssiDbm) {
-  if (rssiDbm >= 0) return -1.0f;
-  float exponent = (PROX_TX_POWER_1M_DBM - (float)rssiDbm) / (10.0f * PROX_PATH_LOSS_N);
-  float dist = powf(10.0f, exponent);
-  if (dist < 0.1f) dist = 0.1f;
-  if (dist > 99.9f) dist = 99.9f;
-  return dist;
-}
-
-void emitWatchReport(unsigned long nowMs, bool force) {
-  if (!force && (nowMs - lastWatchReportMs) < WATCH_REPORT_INTERVAL_MS) {
-    return;
-  }
-  lastWatchReportMs = nowMs;
-
-  int rssiSnap = lastWatchRssi;
-  bool seenSnap = watchDetectedThisScan;
-  bool everSnap = watchEverDetected;
-  bool nearSnap = watchInRange;
-
-  estimatedWatchDistanceM = (everSnap && rssiSnap < 0)
-                              ? estimateDistanceFromRssi(rssiSnap)
-                              : -1.0f;
-
-  String distStr = (estimatedWatchDistanceM >= 0.0f)
-                       ? (String(estimatedWatchDistanceM, 1) + "m")
-                       : "n/a";
-  String report = "watch:seen=" + String(seenSnap ? "1" : "0") +
-                  ",ever=" + String(everSnap ? "1" : "0") +
-                  ",near=" + String(nearSnap ? "1" : "0") +
-                  ",rssi=" + String(rssiSnap) +
-                  ",dist=" + distStr +
-                  ",away_m=" + String(distWithoutWatchM, 1) +
-                  ",lock=" + String(bikeUnlocked ? "false" : "true");
-  sendLineBoth(report);
-}
-
-void btGapCallback(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t* param) {
-  if (event == ESP_BT_GAP_DISC_RES_EVT) {
-    if (memcmp(param->disc_res.bda, TARGET_WATCH_BDA, 6) == 0) {
-      int rssi = -127;
-      for (int i = 0; i < param->disc_res.num_prop; i++) {
-        if (param->disc_res.prop[i].type == ESP_BT_GAP_DEV_PROP_RSSI) {
-          rssi = *(int8_t*)(param->disc_res.prop[i].val);
-          break;
-        }
-      }
-
-      watchDetectedThisScan = true;
-      watchEverDetected = true;
-      lastWatchRssi = rssi;
-      lastWatchSeenMs = millis();
-      watchInRange = (rssi >= PROX_RSSI_THRESHOLD_DBM);
-      watchStateDirty = true;
-
-      esp_bt_gap_cancel_discovery();
-    }
-  }
-  else if (event == ESP_BT_GAP_DISC_STATE_CHANGED_EVT) {
-    if (param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STARTED) {
-      btDiscoveryRunning = true;
-    } else if (param->disc_st_chg.state == ESP_BT_GAP_DISCOVERY_STOPPED) {
-      btDiscoveryRunning = false;
-      watchStateDirty = true;
-    }
-  }
-}
-
-void updateWatchProximityScan(unsigned long nowMs) {
-  if (watchStateDirty) {
-    watchStateDirty = false;
-    if (watchInRange) {
-      distWithoutWatchM = 0.0f;
-      if (watchAwaySysAlertActive) {
-        watchAwaySysAlertActive = false;
-        sendLineBoth("prox:ok");
-      }
-    }
-    if (watchInRange != lastReportedWatchInRange) {
-      lastReportedWatchInRange = watchInRange;
-      emitWatchReport(nowMs, true);
-    }
-  }
-
-  if (bleConnected || permanentUnlockActive) {
-    if (btDiscoveryRunning) {
-      esp_bt_gap_cancel_discovery();
-    }
-    emitWatchReport(nowMs, false);
-    return;
-  }
-
-  unsigned long intervalMs = BT_SCAN_IDLE_NEVER_MS;
-  if (watchEverDetected) {
-    if (watchInRange) {
-      intervalMs = BT_SCAN_IN_RANGE_MS;
-    } else {
-      intervalMs = isRolling ? BT_SCAN_ROLLING_LOST_MS : BT_SCAN_STOPPED_LOST_MS;
-    }
-  }
-
-  if (!btDiscoveryRunning && (nowMs - lastBtScanStartMs) >= intervalMs) {
-    lastBtScanStartMs = nowMs;
-    watchDetectedThisScan = false;
-    esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, 1, 0);
-  }
-
-  if (watchEverDetected && watchInRange && (nowMs - lastWatchSeenMs > 14000UL)) {
-    watchInRange = false;
-    distWithoutWatchM = 0.0f;
-    if (lastReportedWatchInRange) {
-      lastReportedWatchInRange = false;
-      emitWatchReport(nowMs, true);
-    }
-  }
-
-  emitWatchReport(nowMs, false);
-}
-
-// =========================================================================
-// 9. CALLBACKS BLE SERVER & CHARACTERISTIC (DUAL-MODE BLUEDROID)
-// =========================================================================
-class BikeServerCallbacks : public BLEServerCallbacks {
-  void onConnect(BLEServer* server) override {
+class BikeServerCallbacks : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer* server, NimBLEConnInfo& connInfo) override {
     bleConnected = true;
-    bikeUnlocked = true;
-    watchAwaySysAlertActive = false;
-    distWithoutWatchM = 0.0f;
-    if (btDiscoveryRunning) {
-      esp_bt_gap_cancel_discovery();
-    }
-    sendLineBoth("lock:false");
-    sendEventBoth("BLE", "Client connecté");
+    logDebug("BLE", "Client connecté");
   }
 
-  void onDisconnect(BLEServer* server) override {
+  void onDisconnect(NimBLEServer* server, NimBLEConnInfo& connInfo, int reason) override {
     bleConnected = false;
-    sendEventBoth("BLE", "Client déconnecté");
-    BLEDevice::startAdvertising();
+    logDebug("BLE", "Client déconnecté, reprise advertising");
+    NimBLEDevice::startAdvertising();
   }
 };
 
-class BikeRxCallbacks : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic* pCharacteristic) override {
-    String rxValue = pCharacteristic->getValue();
-    if (rxValue.length() == 0) return;
+class BikeRxCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* pCharacteristic, NimBLEConnInfo& connInfo) override {
+    std::string rxValue = pCharacteristic->getValue();
+    if (rxValue.empty()) return;
 
     portENTER_CRITICAL(&bleMux);
-    bleStreamBuffer += rxValue;
+    bleStreamBuffer.concat(rxValue.c_str(), rxValue.length());
     portEXIT_CRITICAL(&bleMux);
   }
 };
 
-void initDualBluetooth() {
-  BLEDevice::init(BLE_DEVICE_NAME);
-  esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_DEFAULT, ESP_PWR_LVL_N0);
-  esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_ADV, ESP_PWR_LVL_N0);
-  esp_bredr_tx_power_set(ESP_PWR_LVL_N0, ESP_PWR_LVL_N0);
+void initNimBLE() {
+  NimBLEDevice::init(BLE_DEVICE_NAME);
+  NimBLEDevice::setPower(ESP_PWR_LVL_P9);
 
-  esp_bt_gap_register_callback(btGapCallback);
-  esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE, ESP_BT_NON_DISCOVERABLE);
-
-  pServer = BLEDevice::createServer();
+  pServer = NimBLEDevice::createServer();
   pServer->setCallbacks(new BikeServerCallbacks());
 
-  BLEService* pService = pServer->createService(SERVICE_UUID);
+  NimBLEService* pService = pServer->createService(SERVICE_UUID);
 
   pTxChar = pService->createCharacteristic(
       CHAR_TX_UUID,
-      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
-  pTxChar->addDescriptor(new BLE2902());
+      NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
 
   pRxChar = pService->createCharacteristic(
       CHAR_RX_UUID,
-      BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
+      NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
   pRxChar->setCallbacks(new BikeRxCallbacks());
 
   pService->start();
 
-  BLEAdvertising* pAdvertising = BLEDevice::getAdvertising();
+  NimBLEAdvertising* pAdvertising = NimBLEDevice::getAdvertising();
   pAdvertising->addServiceUUID(SERVICE_UUID);
-  pAdvertising->setScanResponse(false);
-  pAdvertising->setMinInterval(0x0140);
-  pAdvertising->setMaxInterval(0x01E0);
-  BLEDevice::startAdvertising();
+  pAdvertising->setName(BLE_DEVICE_NAME);
+  pAdvertising->start();
 
-  sendEventBoth("BT", "Dual-Mode actif (BLE UART + BR/EDR Eco)");
+  logDebug("BLE", "NimBLE actif : " BLE_DEVICE_NAME);
 }
 
 // =========================================================================
-// 10. PARSING DES COMMANDES (DÉLIMITÉES PAR '\n')
+// 9. MODES, PRESETS & COMMANDES
 // =========================================================================
+void enterNormalMode() {
+  currentOpMode = MODE_NORMAL;
+  lcShowingResult = false;
+  sendFrame("mode:normal");
+}
+
+void enterLaunchControlMode() {
+  currentOpMode = MODE_LAUNCH_CONTROL;
+  lcState = LC_SELECT_TARGET;
+  lcTargetSpeedKmh = 40;
+  lcEnterMs = millis();
+  lcShowingResult = false;
+  sendFrame("mode:lc");
+}
+
+void spawnChristmasDots(unsigned long nowMs) {
+  struct StripInfo { uint8_t id; uint16_t len; };
+  StripInfo strips[] = {
+    {0, TOTAL_AV_L}, {1, TOTAL_AV_R}, {2, TOTAL_HC_L},
+    {3, PX_HC_R},    {4, TOTAL_SCA},  {5, TOTAL_SEL},
+    {6, TOTAL_AR_L}, {7, TOTAL_AR_R}
+  };
+
+  uint8_t chosenHue = random8();
+  CRGB dotColor = CHSV(chosenHue, 255, 255);
+
+  for (int s = 0; s < 8; s++) {
+    uint16_t startOffset = random(0, 3);
+    for (uint16_t idx = startOffset; idx < strips[s].len; idx += 3) {
+      for (int k = 0; k < MAX_XMAS_DOTS; k++) {
+        if (!xmasDots[k].active) {
+          xmasDots[k].active = true;
+          xmasDots[k].stripId = strips[s].id;
+          xmasDots[k].index = idx;
+          xmasDots[k].color = dotColor;
+          xmasDots[k].startMs = nowMs;
+          break;
+        }
+      }
+    }
+  }
+}
+
 void processCommand(String cmd) {
   cmd.replace("\r", "");
   cmd.trim();
   if (cmd.length() == 0) return;
-  sendEventBoth("RX", cmd);
+  logDebug("RX_CMD", cmd);
 
   // --- Lumière (L:) ---
   if (cmd == "L:OFF") {
     currentLightMode = LIGHT_OFF;
-    sendLineBoth("light:false");
+    sendFrame("light:false");
   }
   else if (cmd == "L:LOW") {
     currentLightMode = LIGHT_LOW;
-    sendLineBoth("light:true");
+    sendFrame("light:true");
   }
   else if (cmd == "L:HIGH") {
     currentLightMode = LIGHT_HIGH;
-    sendLineBoth("light:true");
+    sendFrame("light:true");
   }
   else if (cmd == "L:INHIBIT") {
     currentLightMode = LIGHT_INHIBIT;
     currentBlinker = BLINK_NONE;
-    sendLineBoth("light:false");
+    sendFrame("light:false");
   }
   else if (cmd == "L:LEFT") {
     if (currentLightMode != LIGHT_INHIBIT) {
       currentBlinker = BLINK_LEFT;
       lastBlinkCycle = millis();
       blinkMinSpeedKmh = currentSpeedKmh;
-      sendLineBoth("bl:l");
+      sendFrame("bl:l");
     }
   }
   else if (cmd == "L:RIGHT") {
@@ -566,15 +433,15 @@ void processCommand(String cmd) {
       currentBlinker = BLINK_RIGHT;
       lastBlinkCycle = millis();
       blinkMinSpeedKmh = currentSpeedKmh;
-      sendLineBoth("bl:r");
+      sendFrame("bl:r");
     }
   }
   else if (cmd == "L:STOP") {
     currentBlinker = BLINK_NONE;
-    sendLineBoth("bl:false");
+    sendFrame("bl:false");
   }
 
-  // --- Custom / Presets (C:) ---
+  // --- Custom / Presets / Modes (C:) ---
   else if (cmd.startsWith("C:COL:")) {
     String hexStr = cmd.substring(6);
     hexStr.trim();
@@ -593,32 +460,46 @@ void processCommand(String cmd) {
     customBrightness = (uint8_t)constrain(bri, 0, 255);
   }
   else if (cmd == "C:N") {
-    currentOpMode = MODE_NORMAL;
-    sendLineBoth("mode:normal");
+    enterNormalMode();
   }
   else if (cmd == "C:P1") {
     currentOpMode = MODE_PRESET1;
-    sendLineBoth("preset:1");
+    sendFrame("preset:1");
   }
   else if (cmd == "C:P2") {
     currentOpMode = MODE_PRESET2;
     tronCycleStartMs = millis();
-    sendLineBoth("preset:2");
+    sendFrame("preset:2");
   }
   else if (cmd == "C:P3") {
     currentOpMode = MODE_PRESET3;
     lastXmasAnimMs = millis();
-    sendLineBoth("preset:3");
+    sendFrame("preset:3");
   }
   else if (cmd == "C:P4") {
     currentOpMode = MODE_PRESET4;
-    sendLineBoth("preset:4");
+    sendFrame("preset:4");
+  }
+  else if (cmd == "C:LC") {
+    enterLaunchControlMode();
+  }
+
+  // --- Music (M:) ---
+  else if (cmd == "A") musicPulseLevel = 255;
+  else if (cmd == "a") musicPulseLevel = 115;
+  else if (cmd == "B") musicPulseLevel = 215;
+  else if (cmd == "b") musicPulseLevel = 95;
+  else if (cmd == "C") musicPulseLevel = 190;
+  else if (cmd == "c") musicPulseLevel = 80;
+  else if (cmd == "1" || cmd == "2" || cmd == "3") {
+    musicEffectType = (uint8_t)cmd.toInt();
+    musicPulseLevel = 240;
   }
 
   // --- Data (Clo:timestamp) ---
   else if (cmd.startsWith("Clo:")) {
     lastClockTimestamp = (unsigned long)strtoul(cmd.substring(4).c_str(), nullptr, 10);
-    sendEventBoth("CLOCK", "ts=" + String(lastClockTimestamp));
+    logDebug("CLOCK", "Timestamp reçu : " + String(lastClockTimestamp));
   }
 }
 
@@ -653,7 +534,7 @@ void pollInputs() {
 }
 
 // =========================================================================
-// 11. CAPTEURS, AUTOMATISMES & TÉLÉMÉTRIE
+// 10. CAPTEURS & TÉLÉMÉTRIE
 // =========================================================================
 bool readBrakePinRaw() {
   int raw = digitalRead(PIN_SW_BRK);
@@ -664,30 +545,29 @@ bool readBrakePinRaw() {
 #endif
 }
 
-void spawnChristmasDots(unsigned long nowMs) {
-  struct StripInfo { uint8_t id; uint16_t len; };
-  StripInfo strips[] = {
-    {0, TOTAL_AV_L}, {1, TOTAL_AV_R}, {2, TOTAL_HC_L},
-    {3, PX_HC_R},    {4, TOTAL_SCA},  {5, TOTAL_SEL},
-    {6, TOTAL_AR_L}, {7, TOTAL_AR_R}
-  };
+void handleLaunchControlBrakeEdge(bool pressed, unsigned long nowMs) {
+  if (currentOpMode != MODE_LAUNCH_CONTROL) return;
 
-  uint8_t chosenHue = random8();
-  CRGB dotColor = CHSV(chosenHue, 255, 255);
+  if (pressed) {
+    lcBrakePressStartMs = nowMs;
+  } else {
+    unsigned long holdDuration = nowMs - lcBrakePressStartMs;
 
-  for (int s = 0; s < 8; s++) {
-    uint16_t startOffset = random(0, 3);
-    for (uint16_t idx = startOffset; idx < strips[s].len; idx += 3) {
-      for (int k = 0; k < MAX_XMAS_DOTS; k++) {
-        if (!xmasDots[k].active) {
-          xmasDots[k].active = true;
-          xmasDots[k].stripId = strips[s].id;
-          xmasDots[k].index = idx;
-          xmasDots[k].color = dotColor;
-          xmasDots[k].startMs = nowMs;
-          break;
-        }
+    if (lcState == LC_SELECT_TARGET) {
+      if (holdDuration < 1000) {
+        lcTargetSpeedKmh += 10;
+        if (lcTargetSpeedKmh > 40) lcTargetSpeedKmh = 10;
+        sendFrame("lc_target:" + String(lcTargetSpeedKmh));
       }
+    }
+    else if (lcState == LC_VALIDATING_HOLD) {
+      lcState = LC_PREP_READY;
+      sendFrame("lc_state:ready");
+    }
+    else if (lcState == LC_SECOND_HOLD) {
+      lcState = LC_RUNNING_TIMER;
+      lcTimerStartMs = nowMs;
+      sendFrame("lc_state:running");
     }
   }
 }
@@ -695,13 +575,7 @@ void spawnChristmasDots(unsigned long nowMs) {
 void updateSensorsAndTelemetry() {
   unsigned long now = millis();
 
-  if (!permanentUnlockActive && cheatWindowStartMs > 0 && (now - cheatWindowStartMs) >= CHEAT_WINDOW_MS) {
-    resetCheatSequence();
-  }
-
-  updateWatchProximityScan(now);
-
-  // 1. Lecture frein avec anti-rebond
+  // 1. Frein avec anti-rebond
   bool sampleBrk = readBrakePinRaw();
   if (sampleBrk != lastRawBrakeReading) {
     lastRawBrakeReading = sampleBrk;
@@ -710,23 +584,31 @@ void updateSensorsAndTelemetry() {
   if ((now - lastBrakeDebounceMs) >= BRAKE_DEBOUNCE_MS) {
     if (sampleBrk != isBraking) {
       isBraking = sampleBrk;
-
-      if (isBraking) {
-        onCheatBrakePress(now);
-      }
+      handleLaunchControlBrakeEdge(isBraking, now);
 
       if (isBraking != lastBrakeState) {
         lastBrakeState = isBraking;
         if (currentLightMode == LIGHT_INHIBIT) {
-          sendLineBoth("break:false");
+          sendFrame("break:false");
         } else {
-          sendLineBoth(isBraking ? "break:true" : "break:false");
+          sendFrame(isBraking ? "break:true" : "break:false");
         }
       }
     }
   }
 
-  // 2. Lecture vibrations (SW-VIB) pour Preset 3 (Noël)
+  // Launch Control : maintien >= 1s
+  if (currentOpMode == MODE_LAUNCH_CONTROL && isBraking) {
+    unsigned long heldMs = now - lcBrakePressStartMs;
+    if (lcState == LC_SELECT_TARGET && heldMs >= 1000) {
+      lcState = LC_VALIDATING_HOLD;
+      sendFrame("lc_state:validated");
+    } else if (lcState == LC_PREP_READY && heldMs >= 35) {
+      lcState = LC_SECOND_HOLD;
+    }
+  }
+
+  // 2. Vibrations (SW-VIB) pour Preset 3 (< 2 changements en 1s)
   int vibPin = digitalRead(PIN_SW_VIB);
   if (vibPin != lastVibPinState) {
     lastVibPinState = vibPin;
@@ -744,79 +626,37 @@ void updateSensorsAndTelemetry() {
     }
   }
 
-  // 3. Impulsions roue (SW-WHL) : vitesse < 2.0 km/h forcée à 0.0 km/h
+  // 3. Impulsions roue (SW-WHL) : vitesse, distance & Tron (t = d / v)
   if (newWheelPulse) {
     newWheelPulse = false;
     unsigned long deltaUs = wheelDeltaMicros;
-    if (deltaUs >= WHEEL_MIN_DELTA_US) {
+    if (deltaUs > 0) {
       float speedMs = WHEEL_CIRC_M / (deltaUs / 1000000.0f);
-      float rawSpeedKmh = speedMs * 3.6f;
+      currentSpeedKmh = speedMs * 3.6f;
 
-      if (rawSpeedKmh < MIN_VALID_SPEED_KMH) {
-        filteredSpeedKmh = 0.0f;
-        currentSpeedKmh = 0.0f;
-      } else {
-        bool plausibleJump = true;
-        if (filteredSpeedKmh < 6.0f && (rawSpeedKmh - filteredSpeedKmh) > 12.0f) {
-          plausibleJump = false;
-        }
-
-        if (rawSpeedKmh <= 65.0f && plausibleJump) {
-          if (filteredSpeedKmh < MIN_VALID_SPEED_KMH) {
-            filteredSpeedKmh = rawSpeedKmh;
-          } else {
-            filteredSpeedKmh = (0.80f * filteredSpeedKmh) + (0.20f * rawSpeedKmh);
-          }
-          currentSpeedKmh = (filteredSpeedKmh < MIN_VALID_SPEED_KMH) ? 0.0f : filteredSpeedKmh;
-
-          if (currentSpeedKmh >= MIN_VALID_SPEED_KMH && speedMs > 0.2f) {
-            unsigned long computedMs = (unsigned long)((TRON_DISTANCE_M / speedMs) * 1000.0f);
-            tronTransitMs = constrain(computedMs, 180UL, 8000UL);
-          }
-        }
+      if (speedMs > 0.05f) {
+        unsigned long computedMs = (unsigned long)((TRON_DISTANCE_M / speedMs) * 1000.0f);
+        tronTransitMs = constrain(computedMs, 120UL, 8000UL);
       }
     }
-
     totalDistanceKm = (totalWheelRevs * WHEEL_CIRC_M) / 1000.0f;
-    onCheatWheelRev(now);
 
-    if (currentSpeedKmh >= MIN_VALID_SPEED_KMH) {
-      if (!isRolling) {
-        isRolling = true;
-        hasEverRolled = true;
-        rollStateChangedMs = now;
-      }
-
-      if (!permanentUnlockActive && watchEverDetected && !watchInRange) {
-        distWithoutWatchM += WHEEL_CIRC_M;
-        if (distWithoutWatchM >= PROX_AWAY_DIST_M && !watchAwaySysAlertActive) {
-          watchAwaySysAlertActive = true;
-          watchAwaySysStartMs = now;
-          sendLineBoth("prox:away_10m");
-        }
-      }
+    if (!isRolling) {
+      isRolling = true;
+      hasEverRolled = true;
+      rollStateChangedMs = now;
     }
   }
 
-  if (watchAwaySysAlertActive && (!watchEverDetected || watchInRange || permanentUnlockActive)) {
-    watchAwaySysAlertActive = false;
-    distWithoutWatchM = 0.0f;
-  } else if (watchAwaySysAlertActive && (now - watchAwaySysStartMs) >= WATCH_AWAY_SYS_DURATION_MS) {
-    watchAwaySysAlertActive = false;
-    distWithoutWatchM = 0.0f;
-  }
-
-  // Détection de l'arrêt (> 2.5 s sans impulsion roue)
   if ((micros() - lastWheelPulseMicros) > 2500000UL) {
     currentSpeedKmh = 0.0f;
-    filteredSpeedKmh = 0.0f;
     if (isRolling) {
       isRolling = false;
       rollStateChangedMs = now;
     }
   }
 
-  // 4. Économie d'énergie (50% arrêt -> rampe progressive vers 100% au roulage)
+  // 4. Économie d'énergie (50% arrêt -> rampe 100% au roulage)
   if (!hasEverRolled || !isRolling) {
     ecoBrightnessFactor = 0.50f;
   } else {
@@ -829,11 +669,11 @@ void updateSensorsAndTelemetry() {
   }
 
   // 5. Éclairage sol avant SCA
-  if (currentLightMode == LIGHT_INHIBIT) {
+  if (currentLightMode == LIGHT_INHIBIT || currentLightMode == LIGHT_LOW) {
     scaFadeFactor = 0.0f;
   } else if (currentLightMode == LIGHT_HIGH) {
     scaFadeFactor = 1.0f;
-  } else if (currentLightMode == LIGHT_OFF) {
+  } else { // LIGHT_OFF
     if (!hasEverRolled || !isRolling) {
       scaFadeFactor = 1.0f;
     } else {
@@ -844,22 +684,9 @@ void updateSensorsAndTelemetry() {
         scaFadeFactor = 1.0f - ((float)rollElapsed / (float)SCA_FADEOUT_MS);
       }
     }
-  } else {
-    scaFadeFactor = 0.0f;
   }
 
-  // 6. Freinage d'urgence (sans jamais envoyer emergencycall)
-  if ((now - prevSpeedSampleMs) >= 100) {
-    float dtSec = (now - prevSpeedSampleMs) / 1000.0f;
-    float decelKmhPerSec = (prevSpeedSampleKmh - currentSpeedKmh) / dtSec;
-    if (prevSpeedSampleKmh >= 10.0f && decelKmhPerSec >= 18.0f && currentLightMode != LIGHT_INHIBIT) {
-      emergencyBrakeUntilMs = now + 2500;
-    }
-    prevSpeedSampleKmh = currentSpeedKmh;
-    prevSpeedSampleMs = now;
-  }
-
-  // 7. Arrêt automatique des clignotants
+  // 6. Arrêt automatique des clignotants (v_min + réaccélération adaptative)
   if (currentBlinker != BLINK_NONE) {
     if (currentSpeedKmh < blinkMinSpeedKmh) {
       blinkMinSpeedKmh = currentSpeedKmh;
@@ -870,20 +697,44 @@ void updateSensorsAndTelemetry() {
                               : (deltaBoost >= 5.0f);
     if (shouldAutoCancel) {
       currentBlinker = BLINK_NONE;
-      sendLineBoth("bl:false");
+      sendFrame("bl:false");
     }
   }
 
-  // 8. Télémétrie périodique non-spammante (USB + BLE)
-  if ((now - lastTelemetryFast) >= TELEMETRY_INTERVAL_MS) {
+  // 7. Machine à états vitesse Launch Control
+  if (currentOpMode == MODE_LAUNCH_CONTROL) {
+    if (lcState == LC_RUNNING_TIMER) {
+      if (currentSpeedKmh >= (float)lcTargetSpeedKmh) {
+        lcRecordedSec = (now - lcTimerStartMs) / 1000.0f;
+        lcShowingResult = true;
+        lcResultShowUntilMs = now + 5000;
+        lcState = LC_FINISHED_ROLLING;
+        sendFrame("speed:" + String(lcRecordedSec, 1) + "s");
+      }
+    } else if (lcState == LC_FINISHED_ROLLING) {
+      if (lcShowingResult && now >= lcResultShowUntilMs) {
+        lcShowingResult = false;
+      }
+      if (!isRolling && currentSpeedKmh <= 0.1f) {
+        enterNormalMode();
+      }
+    }
+  }
+
+  // 8. Télémétrie périodique
+  if ((now - lastTelemetryFast) >= 2000) {
     lastTelemetryFast = now;
-    sendLineBoth("speed:" + String(currentSpeedKmh, 1));
-    sendLineBoth("distance:" + String(totalDistanceKm, 2));
+    if (currentOpMode == MODE_LAUNCH_CONTROL && lcShowingResult && now < lcResultShowUntilMs) {
+      sendFrame("speed:" + String(lcRecordedSec, 1) + "s");
+    } else {
+      sendFrame("speed:" + String(currentSpeedKmh, 1));
+    }
+    sendFrame("distance:" + String(totalDistanceKm, 2));
   }
 }
 
 // =========================================================================
-// 12. AFFICHAGE PAR SEGMENT & MODES
+// 11. RENDU VISUEL
 // =========================================================================
 void fillSegment(CRGB* strip, int startIdx, int count, CRGB color) {
   for (int i = startIdx; i < startIdx + count; i++) {
@@ -898,48 +749,10 @@ void setRightHandlebarPixel(int logicalFromCenter, CRGB color) {
   }
 }
 
-void fillAllStripsSolid(CRGB color) {
-  fill_solid(leds_AV_L, TOTAL_AV_L, color);
-  fill_solid(leds_AV_R, TOTAL_AV_R, color);
-  fill_solid(leds_HC_L, TOTAL_HC_L, color);
-  fill_solid(leds_HCR_SYS, TOTAL_HCR_SYS, color);
-  fill_solid(leds_SCA, TOTAL_SCA, color);
-  fill_solid(leds_SEL, TOTAL_SEL, color);
-  fill_solid(leds_AR_L, TOTAL_AR_L, color);
-  fill_solid(leds_AR_R, TOTAL_AR_R, color);
-}
-
-void updateHeadlightsHardware() {
-  if (currentLightMode == LIGHT_INHIBIT) {
-    digitalWrite(PIN_HP_M, LOW);
-    digitalWrite(PIN_HP_C, LOW);
-    return;
-  }
-  if (currentLightMode == LIGHT_OFF) {
-    digitalWrite(PIN_HP_M, LOW);
-    digitalWrite(PIN_HP_C, LOW);
-  } else if (currentLightMode == LIGHT_LOW) {
-    digitalWrite(PIN_HP_M, LOW);
-    digitalWrite(PIN_HP_C, HIGH);
-  } else if (currentLightMode == LIGHT_HIGH) {
-    digitalWrite(PIN_HP_M, HIGH);
-    digitalWrite(PIN_HP_C, HIGH);
-  }
-}
-
 void renderSysGauge(bool forceRed, bool dimGreenMode) {
   int sysStartIdx = PX_HC_R;
   int sysLastIdx = TOTAL_HCR_SYS - 1;
   int speedBarCount = PX_SYS - 1;
-
-  if (watchAwaySysAlertActive && !permanentUnlockActive && watchEverDetected && !watchInRange) {
-    bool blinkRed = ((millis() / 160) % 2) == 0;
-    CRGB sysRed = blinkRed ? CRGB(255, 0, 0) : CRGB::Black;
-    for (int i = 0; i < PX_SYS; i++) {
-      leds_HCR_SYS[sysStartIdx + i] = sysRed;
-    }
-    return;
-  }
 
   if (forceRed) {
     for (int i = 0; i < PX_SYS; i++) {
@@ -980,6 +793,24 @@ void renderSysGauge(bool forceRed, bool dimGreenMode) {
     }
   } else {
     leds_HCR_SYS[sysLastIdx] = dimGreenMode ? CRGB(0, 20, 0) : CRGB::Black;
+  }
+}
+
+void updateHeadlightsHardware() {
+  if (currentLightMode == LIGHT_INHIBIT) {
+    digitalWrite(PIN_HP_M, LOW);
+    digitalWrite(PIN_HP_C, LOW);
+    return;
+  }
+  if (currentLightMode == LIGHT_OFF) {
+    digitalWrite(PIN_HP_M, LOW);
+    digitalWrite(PIN_HP_C, LOW);
+  } else if (currentLightMode == LIGHT_LOW) {
+    digitalWrite(PIN_HP_M, LOW);
+    digitalWrite(PIN_HP_C, HIGH);
+  } else if (currentLightMode == LIGHT_HIGH) {
+    digitalWrite(PIN_HP_M, HIGH);
+    digitalWrite(PIN_HP_C, HIGH);
   }
 }
 
@@ -1033,14 +864,6 @@ void renderNormalMode() {
       fillSegment(leds_HCR_SYS, 0, PX_HC_R, blinkColor);
       fillSegment(leds_AR_R, 0, PX_AR_R, blinkColor);
     }
-  }
-
-  if (millis() < emergencyBrakeUntilMs) {
-    bool flashEmerg = ((millis() / 110) % 2) == 0;
-    CRGB emergCol = flashEmerg ? CRGB(255, 0, 0) : CRGB::Black;
-    fillSegment(leds_AR_L, 0, PX_AR_L, emergCol);
-    fillSegment(leds_AR_R, 0, PX_AR_R, emergCol);
-    fillSegment(leds_SEL, 0, PX_SEL, emergCol);
   }
 
   renderSysGauge(false, false);
@@ -1113,23 +936,23 @@ void renderPreset2Tron() {
 
     if (idx < PX_FA_L) {
       int forkIdx = (PX_FA_L - 1) - idx;
-      if (forkIdx >= 0 && forkIdx < PX_FA_L) leds_AV_L[PX_GD_L + forkIdx] = c;
-      if (forkIdx >= 0 && forkIdx < PX_FA_R) leds_AV_R[PX_GD_R + forkIdx] = c;
+      leds_AV_L[PX_GD_L + forkIdx] = c;
+      leds_AV_R[PX_GD_R + forkIdx] = c;
     } else if (idx < PX_FA_L + PX_GD_L) {
       int gdIdx = idx - PX_FA_L;
-      if (gdIdx >= 0 && gdIdx < PX_GD_L) leds_AV_L[gdIdx] = c;
+      leds_AV_L[gdIdx] = c;
       setRightHandlebarPixel(gdIdx, c);
     } else if (idx < PX_FA_L + PX_GD_L + PX_HC_L) {
       int hcIdx = idx - (PX_FA_L + PX_GD_L);
-      if (hcIdx >= 0 && hcIdx < PX_HC_L) leds_HC_L[hcIdx] = c;
-      if (hcIdx >= 0 && hcIdx < PX_HC_R) leds_HCR_SYS[hcIdx] = c;
+      leds_HC_L[hcIdx] = c;
+      leds_HCR_SYS[hcIdx] = c;
     } else if (idx < PX_FA_L + PX_GD_L + PX_HC_L + PX_SCA) {
       int scaIdx = idx - (PX_FA_L + PX_GD_L + PX_HC_L);
-      if (scaIdx >= 0 && scaIdx < PX_SCA) leds_SCA[scaIdx] = c;
+      leds_SCA[scaIdx] = c;
     } else {
       int arIdx = idx - (PX_FA_L + PX_GD_L + PX_HC_L + PX_SCA);
-      if (arIdx >= 0 && arIdx < PX_AR_L) leds_AR_L[arIdx] = c;
-      if (arIdx >= 0 && arIdx < PX_AR_R) leds_AR_R[arIdx] = c;
+      leds_AR_L[arIdx] = c;
+      leds_AR_R[arIdx] = c;
     }
   }
 
@@ -1141,18 +964,23 @@ void renderPreset3Christmas() {
   unsigned long now = millis();
   CRGB dimGreen = CRGB(0, 26, 0);
 
-  fillAllStripsSolid(dimGreen);
+  fill_solid(leds_AV_L, TOTAL_AV_L, dimGreen);
+  fill_solid(leds_AV_R, TOTAL_AV_R, dimGreen);
+  fill_solid(leds_HC_L, TOTAL_HC_L, dimGreen);
+  fill_solid(leds_HCR_SYS, PX_HC_R, dimGreen);
+  fill_solid(leds_SCA, TOTAL_SCA, dimGreen);
+  fill_solid(leds_SEL, TOTAL_SEL, dimGreen);
+  fill_solid(leds_AR_L, TOTAL_AR_L, dimGreen);
+  fill_solid(leds_AR_R, TOTAL_AR_R, dimGreen);
 
   float dtSec = (now - lastXmasAnimMs) / 1000.0f;
   lastXmasAnimMs = now;
-  if (currentSpeedKmh >= MIN_VALID_SPEED_KMH) {
+  if (currentSpeedKmh > 0.5f) {
     xmasScrollPos += (currentSpeedKmh * 0.6f) * dtSec;
     int offset = ((int)xmasScrollPos) % 4;
     for (int i = offset; i < PX_AR_L; i += 4) {
-      leds_AR_L[i] = CRGB(0, 95, 25);
-    }
-    for (int i = offset; i < PX_AR_R; i += 4) {
-      leds_AR_R[i] = CRGB(0, 95, 25);
+      leds_AR_L[i] = CRGB(0, 90, 25);
+      leds_AR_R[i] = CRGB(0, 90, 25);
     }
   }
 
@@ -1174,8 +1002,8 @@ void renderPreset3Christmas() {
       case 3: if (idx < PX_HC_R)    leds_HCR_SYS[idx] = c; break;
       case 4: if (idx < TOTAL_SCA)  leds_SCA[idx] = c; break;
       case 5: if (idx < TOTAL_SEL)  leds_SEL[idx] = c; break;
-      case 6: if (idx < PX_AR_L)    leds_AR_L[idx] = c; break;
-      case 7: if (idx < PX_AR_R)    leds_AR_R[idx] = c; break;
+      case 6: if (idx < TOTAL_AR_L) leds_AR_L[idx] = c; break;
+      case 7: if (idx < TOTAL_AR_R) leds_AR_R[idx] = c; break;
     }
   }
 
@@ -1198,16 +1026,102 @@ void renderPreset4Strobe() {
   renderSysGauge(false, false);
 }
 
-void updateAllOutputs() {
+void renderLaunchControl() {
   unsigned long now = millis();
+  int sysStartIdx = PX_HC_R;
 
-  if (cheatGreenUntilMs > 0 && now < cheatGreenUntilMs) {
-    FastLED.setBrightness(255);
-    fillAllStripsSolid(CRGB(0, 255, 0));
-    FastLED.show();
-    return;
-  } else if (cheatGreenUntilMs > 0 && now >= cheatGreenUntilMs) {
-    cheatGreenUntilMs = 0;
+  if (lcState == LC_SELECT_TARGET) {
+    unsigned long enterElapsed = now - lcEnterMs;
+    uint8_t introBri = 0;
+    if (enterElapsed < 800) {
+      introBri = (uint8_t)map(enterElapsed, 0, 800, 0, 255);
+    } else if (enterElapsed < 1600) {
+      introBri = (uint8_t)map(enterElapsed, 800, 1600, 255, 40);
+    } else {
+      introBri = beatsin8(20, 25, 90);
+    }
+
+    CRGB w = CRGB(introBri, introBri, introBri);
+    fill_solid(leds_AV_L, TOTAL_AV_L, w);
+    fill_solid(leds_AV_R, TOTAL_AV_R, w);
+    fill_solid(leds_HC_L, TOTAL_HC_L, w);
+    fill_solid(leds_HCR_SYS, PX_HC_R, w);
+    fill_solid(leds_SCA, TOTAL_SCA, w);
+    fill_solid(leds_SEL, TOTAL_SEL, w);
+    fill_solid(leds_AR_L, TOTAL_AR_L, w);
+    fill_solid(leds_AR_R, TOTAL_AR_R, w);
+
+    int selectedBars = constrain(lcTargetSpeedKmh / 10, 1, 4);
+    for (int i = 0; i < PX_SYS; i++) {
+      if (i < 4) {
+        leds_HCR_SYS[sysStartIdx + i] = (i < selectedBars) ? CRGB(255, 180, 0) : CRGB(20, 20, 20);
+      } else {
+        leds_HCR_SYS[sysStartIdx + i] = CRGB::Black;
+      }
+    }
+  }
+  else if (lcState == LC_VALIDATING_HOLD || lcState == LC_PREP_READY || lcState == LC_SECOND_HOLD) {
+    uint8_t breath = beatsin8(35, 70, 255);
+    int step = (now / 65) % 6;
+
+    auto paintScrollBreath = [&](CRGB* strip, int len) {
+      for (int i = 0; i < len; i++) {
+        uint8_t wave = (((i + step) % 6) < 3) ? breath : (uint8_t)(breath / 4);
+        strip[i] = CRGB(wave, wave, wave);
+      }
+    };
+
+    paintScrollBreath(leds_AV_L, TOTAL_AV_L);
+    paintScrollBreath(leds_AV_R, TOTAL_AV_R);
+    paintScrollBreath(leds_HC_L, TOTAL_HC_L);
+    paintScrollBreath(leds_HCR_SYS, PX_HC_R);
+    paintScrollBreath(leds_SCA, TOTAL_SCA);
+    paintScrollBreath(leds_SEL, TOTAL_SEL);
+    paintScrollBreath(leds_AR_L, TOTAL_AR_L);
+    paintScrollBreath(leds_AR_R, TOTAL_AR_R);
+
+    for (int i = 0; i < PX_SYS; i++) {
+      leds_HCR_SYS[sysStartIdx + i] = CRGB(0, 255, 0);
+    }
+  }
+  else if (lcState == LC_RUNNING_TIMER || lcState == LC_FINISHED_ROLLING) {
+    int hyperStep = (now / 28) % 5;
+
+    auto paintHyperBackward = [&](CRGB* strip, int len, bool invertDir) {
+      for (int i = 0; i < len; i++) {
+        int pos = invertDir ? ((len - 1 - i) + hyperStep) : (i + hyperStep);
+        int mod = pos % 5;
+        uint8_t v = (mod == 0) ? 255 : (mod == 1) ? 140 : (mod == 2) ? 45 : 0;
+        strip[i] = CRGB(v, v, v);
+      }
+    };
+
+    paintHyperBackward(leds_AV_L, TOTAL_AV_L, true);
+    paintHyperBackward(leds_AV_R, TOTAL_AV_R, true);
+    paintHyperBackward(leds_HC_L, TOTAL_HC_L, false);
+    paintHyperBackward(leds_HCR_SYS, PX_HC_R, false);
+    paintHyperBackward(leds_SCA, TOTAL_SCA, false);
+    paintHyperBackward(leds_SEL, TOTAL_SEL, false);
+    paintHyperBackward(leds_AR_L, TOTAL_AR_L, false);
+    paintHyperBackward(leds_AR_R, TOTAL_AR_R, false);
+
+    if (lcState == LC_FINISHED_ROLLING) {
+      for (int i = 0; i < PX_SYS; i++) {
+        leds_HCR_SYS[sysStartIdx + i] = CRGB(0, 255, 0);
+      }
+    } else {
+      float ratio = constrain(currentSpeedKmh / (float)lcTargetSpeedKmh, 0.0f, 1.0f);
+      int lit = (int)(ratio * PX_SYS);
+      for (int i = 0; i < PX_SYS; i++) {
+        leds_HCR_SYS[sysStartIdx + i] = (i < lit) ? CRGB::White : CRGB(15, 15, 15);
+      }
+    }
+  }
+}
+
+void updateAllOutputs() {
+  if (musicPulseLevel > 0) {
+    musicPulseLevel = (musicPulseLevel > 8) ? (musicPulseLevel - 8) : 0;
   }
 
   if (currentLightMode == LIGHT_INHIBIT) {
@@ -1216,7 +1130,7 @@ void updateAllOutputs() {
     FastLED.setBrightness(255);
     FastLED.clear();
     int sysLastIdx = TOTAL_HCR_SYS - 1;
-    bool blinkInhib = ((now / 500) % 2) == 0;
+    bool blinkInhib = ((millis() / 500) % 2) == 0;
     leds_HCR_SYS[sysLastIdx] = blinkInhib ? CRGB(1, 0, 0) : CRGB::Black;
     FastLED.show();
     return;
@@ -1226,6 +1140,12 @@ void updateAllOutputs() {
 
   float baseBri = (float)customBrightness * ecoBrightnessFactor;
   uint8_t finalBri = (uint8_t)constrain((int)baseBri, 10, 255);
+  if (musicPulseLevel > 0) {
+    finalBri = qadd8(finalBri / 2, musicPulseLevel / 2);
+  }
+  if (currentOpMode == MODE_LAUNCH_CONTROL) {
+    finalBri = 255;
+  }
   FastLED.setBrightness(finalBri);
 
   switch (currentOpMode) {
@@ -1244,21 +1164,28 @@ void updateAllOutputs() {
     case MODE_PRESET4:
       renderPreset4Strobe();
       break;
+    case MODE_LAUNCH_CONTROL:
+      renderLaunchControl();
+      break;
   }
 
   FastLED.show();
 }
 
 // =========================================================================
-// 13. SETUP & LOOP
+// 12. SETUP & LOOP
 // =========================================================================
 void setup() {
   Serial.begin(115200);
+  SerialBT.begin("ESP32_RSSI", false);
 
   pinMode(PIN_HP_M, OUTPUT);
   pinMode(PIN_HP_C, OUTPUT);
   digitalWrite(PIN_HP_M, LOW);
   digitalWrite(PIN_HP_C, LOW);
+
+  ledcAttach(PIN_BUZ, BUZ_FREQ_CONFIRM, BUZ_PWM_RES_BITS);
+  stopPassiveBuzzer();
 
   pinMode(PIN_SW_BRK, INPUT);
   pinMode(PIN_SW_WHL, INPUT);
@@ -1282,14 +1209,23 @@ void setup() {
   FastLED.clear();
   FastLED.show();
 
-  prevSpeedSampleMs = millis();
   tronCycleStartMs = millis();
 
-  initDualBluetooth();
+  initNimBLE();
+
+  xTaskCreatePinnedToCore(
+      proximityScanTask,
+      "ProximityScan",
+      4096,
+      nullptr,
+      1,
+      nullptr,
+      0);
 }
 
 void loop() {
   pollInputs();
+  updatePassiveBuzzer();
   updateSensorsAndTelemetry();
   updateAllOutputs();
 }
