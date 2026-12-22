@@ -173,18 +173,6 @@ break:false\n        --> Événement temps réel de relâchement du frein
 ```
 
 <details>
-<summary><b>🔒 Whitelist Matérielle NimBLE (Cliquer pour dérouler)</b></summary>
-
-Le contrôleur BLE valide l'adresse MAC du périphérique client dès la poignée de main Bluetooth. Les adresses autorisées sont déclarées dans la liste blanche statique :
-
-```cpp
-static const char* WHITELIST_MACS[] = {
-  "94:E1:29:D3:4A:FD",
-  "CC:DB:A7:4A:CB:6E"
-};
-```
-Toute tentative de connexion depuis un appareil non répertorié est immédiatement rejetée au niveau de la pile `NimBLEServerCallbacks::onConnect()`.
-</details>
 
 ---
 
