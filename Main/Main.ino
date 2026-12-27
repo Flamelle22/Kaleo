@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <FastLED.h>
 #include <NimBLEDevice.h>
+#include <algorithm>
 #include <cmath>
 
 // =========================================================================
@@ -59,68 +60,42 @@
 #define BUZ_PWM_RES_BITS  8
 
 // =========================================================================
-// 3. CONSTANTES, LEDS, ROTATION NOMS & UUIDs NIMBLE
+// 3. CONSTANTES, LEDS & UUIDs NIMBLE
 // =========================================================================
 #define LED_TYPE                  WS2815
 #define COLOR_ORDER               RGB
 #define WHEEL_CIRC_M              2.196f    // Roue 27.5"
-#define MAX_SPEED_KMH             40.0f
+#define MAX_SPEED_KMH             40.0f     // Borne interne absolue compteur SYS & télémétrie
 #define MIN_VALID_SPEED_KMH       2.0f      // Sous 2 km/h -> 0.0 km/h
 #define MAX_PLAUSIBLE_SPEED_KMH   65.0f
 #define WHEEL_DEBOUNCE_US         90000UL   // Anti-rebond ISR roue (90 ms)
+#define WHEEL_STOP_TIMEOUT_US     3953000UL // Timeout arrêt (~3,95 s)
 #define SYS_MAX_BRIGHT            128       // Luminosité max SYS (50%)
 #define BLE_DEFAULT_NAME          "Project_Sakura-YZK #56"
 
 #define BRAKE_ACTIVE_HIGH         1
 
-static const char* LOCKED_NAME_LIST[] = {
-  "PRJ_S4K-YZK#84",
-  "SYS_YZK//ERR19",
-  "YZK_CORE//v7.3",
-  "BOOT_S4KURA.42",
-  "DEV_YZK-91//00",
-  "S4KUR4_YZK // 67",
-  "Y0Z4KUR4_38//X",
-  "S@KURA-YZK_12",
-  "YZK_G1ITCH#95",
-  "K4L30 // YZK-24",
-  "YZK_ERR//71",
-  "S4K-YZK#09",
-  "K-YZK//63",
-  "YZK_88.exe",
-  "X-YZK_15//",
-  "N3ON_YZK//47",
-  "LUX_S4KURA#82",
-  "GL0W_YZK-30",
-  "N1GHT_S4K//59",
-  "YZK_L1GHT.76"
-};
-static const size_t LOCKED_NAME_COUNT = sizeof(LOCKED_NAME_LIST) / sizeof(LOCKED_NAME_LIST[0]);
-
 const unsigned long BLINK_PERIOD_MS       = 650;
-const unsigned long ECO_RAMP_MS           = 1800;
-const unsigned long SCA_FADEOUT_MS        = 3500;
+const unsigned long ECO_RAMP_MS           = 10000UL; // Synchronisé sur 10 s
+const unsigned long SCA_FADEOUT_MS        = 10000UL; // Fondu SCA 10 s à l'arrêt
 const float TRON_DISTANCE_M               = 1.50f;
 const unsigned long BRAKE_DEBOUNCE_MS     = 35;
 
 // Anti-rebond verrouillage auto sur absence de client (10 s)
-const unsigned long ABSENCE_LOCK_DELAY_MS = 10000;
-
-// Rotation noms BLE verrouillé / déconnecté (10 s)
-const unsigned long LOCKED_NAME_ROTATE_MS = 10000;
+const unsigned long ABSENCE_LOCK_DELAY_MS = 10000UL;
 
 // Durées & transitions Alarme
-const unsigned long ALARM_ARM_FADE_MS     = 3000;
-const unsigned long ALARM_LVL1_MS         = 10000;
-const unsigned long ALARM_LVL1_COOLDOWN   = 1000;
-const unsigned long ALARM_LVL2_MS         = 20000;
-const unsigned long ALARM_LVL2_COOLDOWN   = 1000;
-const unsigned long ALARM_SIREN_HALF_MS   = 500;
-const unsigned long ALARM_RAMP_IN_MS      = 1200;
-const unsigned long ALARM_RAMP_OUT_MS     = 1800;
+const unsigned long ALARM_ARM_FADE_MS     = 2200UL; // Verrouillage sobre
+const unsigned long ALARM_LVL1_MS         = 10000UL;
+const unsigned long ALARM_LVL1_COOLDOWN   = 1000UL;
+const unsigned long ALARM_LVL2_MS         = 20000UL;
+const unsigned long ALARM_LVL2_COOLDOWN   = 1000UL;
+const unsigned long ALARM_SIREN_HALF_MS   = 500UL;
+const unsigned long ALARM_RAMP_IN_MS      = 1200UL;
+const unsigned long ALARM_RAMP_OUT_MS     = 1800UL;
 
-// Animation chaleureuse de déverrouillage (sans son)
-const unsigned long UNLOCK_WAVE_MS        = 1600;
+// Animation muette de déverrouillage
+const unsigned long UNLOCK_WAVE_MS        = 1600UL;
 
 #define SERVICE_UUID              "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
 #define CHAR_RX_UUID              "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"
@@ -141,14 +116,11 @@ NimBLECharacteristic* pRxChar = nullptr;
 
 portMUX_TYPE bleMux = portMUX_INITIALIZER_UNLOCKED;
 volatile int activeBleClients = 0;
+volatile uint16_t bleNegotiatedMtu = 23;
 volatile bool pendingAppUnlock = false;
 volatile bool pendingAbsenceCheck = false;
 unsigned long lastBleSeenMs = 0;
 bool absenceTimerRunning = false;
-
-size_t lockedNameIdx = 0;
-unsigned long lastLockedNameRotateMs = 0;
-bool lockedNameModeActive = false;
 
 // =========================================================================
 // 4. ÉTATS GLOBAUX DU SYSTÈME
@@ -169,7 +141,7 @@ enum LightMode { LIGHT_OFF, LIGHT_LOW, LIGHT_HIGH, LIGHT_INHIBIT };
 enum BlinkerState { BLINK_NONE, BLINK_LEFT, BLINK_RIGHT };
 
 enum AlarmSubState {
-  ALARM_ARMING,       // Tout blanc + double bip + fade-out ~3 s
+  ALARM_ARMING,       // Verrouillage sobre : balayage atténué + fade-out
   ALARM_STANDBY,      // Veille armée : tout éteint hors dernier pixel SYS bleu très faible
   ALARM_LEVEL1,       // Pré-alerte 10 s
   ALARM_LEVEL2        // Alerte forte 20 s + sirène active 0,5 s ON / 0,5 s OFF
@@ -235,11 +207,11 @@ bool lastBrakeState = false;
 int lastVibPinState = HIGH;
 volatile bool newWheelPulseFromIsr = false;
 
-// Clignotants
+// Clignotants (style conservé à l'identique)
 unsigned long lastBlinkCycle = 0;
 float blinkMinSpeedKmh = 0.0f;
 
-// Vitesse & distance
+// Vitesse & distance (protégées)
 volatile unsigned long lastWheelPulseMicros = 0;
 volatile unsigned long wheelDeltaMicros = 0;
 volatile unsigned long totalWheelRevs = 0;
@@ -254,6 +226,11 @@ unsigned long lastRollActiveMs = 0;
 unsigned long rollStateChangedMs = 0;
 float ecoBrightnessFactor = 0.50f;
 float scaFadeFactor = 1.0f;
+
+// Anti-spam télémétrie
+bool zeroSpeedSentForStop = false;
+float lastSentDistanceKm = -1.0f;
+unsigned long lastTelemetryFast = 0;
 
 // Tron
 unsigned long tronTransitMs = 2000;
@@ -283,16 +260,20 @@ float lcRecordedSec = 0.0f;
 bool lcShowingResult = false;
 unsigned long lcResultShowUntilMs = 0;
 
-// Télémétrie & buffers
-unsigned long lastTelemetryFast = 0;
+// Clock & buffers
 unsigned long lastClockTimestamp = 0;
 String bleStreamBuffer = "";
 String usbBuffer = "";
 String bleLineAccumulator = "";
 
 // =========================================================================
-// 5. HELPERS PWM PHARES 12 V, SIRÈNE ACTIVE & BUZZER PASSIF
+// 5. HELPERS PWM PHARES 12 V, SIRÈNE ACTIVE, BUZZER & LISSAGE
 // =========================================================================
+static float smoothstep01(float x) {
+  x = constrain(x, 0.0f, 1.0f);
+  return x * x * (3.0f - 2.0f * x);
+}
+
 void setHeadlightsPwm(uint8_t dutyM, uint8_t dutyC) {
   ledcWrite(PIN_HP_M, dutyM);
   ledcWrite(PIN_HP_C, dutyC);
@@ -334,17 +315,34 @@ void IRAM_ATTR onWheelPulse() {
 }
 
 // =========================================================================
-// 7. ÉMISSION SYSTÉMATIQUE AVEC '\n' (USB + NIMBLE TX NOTIFY)
+// 7. ÉMISSION SÉCURISÉE (SANS ENVOI HORS CONNEXION, CHUNKÉE)
 // =========================================================================
+bool isBleReadyToNotify() {
+  if (pServer == nullptr || pTxChar == nullptr) return false;
+  if (activeBleClients <= 0) return false;
+  if (pServer->getConnectedCount() == 0) return false;
+  return true;
+}
+
 void sendFrame(const String& frameBody) {
   String out = frameBody;
   if (!out.endsWith("\n")) {
     out += "\n";
   }
   Serial.print(out);
-  if (activeBleClients > 0 && pTxChar != nullptr) {
-    pTxChar->setValue((const uint8_t*)out.c_str(), out.length());
+
+  if (!isBleReadyToNotify()) return;
+
+  uint16_t mtu = bleNegotiatedMtu;
+  size_t maxChunk = (mtu > 23) ? std::min<size_t>(mtu - 3, 180) : 20;
+  const size_t totalLen = out.length();
+  size_t offset = 0;
+
+  while (offset < totalLen) {
+    size_t chunkLen = std::min(maxChunk, totalLen - offset);
+    pTxChar->setValue((const uint8_t*)(out.c_str() + offset), chunkLen);
     pTxChar->notify();
+    offset += chunkLen;
   }
 }
 
@@ -353,23 +351,14 @@ void logDebug(const String& tag, const String& msg) {
 }
 
 // =========================================================================
-// 8. NIMBLE SERVER, CALLBACKS & ROTATION NOM VERROUILLÉ
+// 8. NIMBLE SERVER & CALLBACKS (NOM FIXE, SANS WHITELIST)
 // =========================================================================
-void setBleAdvertisingName(const char* name) {
-  NimBLEAdvertising* pAdv = NimBLEDevice::getAdvertising();
-  if (pAdv == nullptr) return;
-  pAdv->stop();
-  NimBLEDevice::setDeviceName(name);
-  pAdv->setName(name);
-  pAdv->start();
-}
-
 class BikeServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer* server, NimBLEConnInfo& connInfo) override {
     (void)server;
-    (void)connInfo;
     portENTER_CRITICAL(&bleMux);
     activeBleClients++;
+    bleNegotiatedMtu = (connInfo.getMTU() > 0) ? connInfo.getMTU() : 23;
     absenceTimerRunning = false;
     pendingAbsenceCheck = false;
     pendingAppUnlock = true;
@@ -379,6 +368,13 @@ class BikeServerCallbacks : public NimBLEServerCallbacks {
     NimBLEDevice::startAdvertising();
   }
 
+  void onMTUChange(uint16_t MTU, NimBLEConnInfo& connInfo) override {
+    (void)connInfo;
+    portENTER_CRITICAL(&bleMux);
+    bleNegotiatedMtu = (MTU > 0) ? MTU : 23;
+    portEXIT_CRITICAL(&bleMux);
+  }
+
   void onDisconnect(NimBLEServer* server, NimBLEConnInfo& connInfo, int reason) override {
     (void)server;
     (void)connInfo;
@@ -386,6 +382,7 @@ class BikeServerCallbacks : public NimBLEServerCallbacks {
     portENTER_CRITICAL(&bleMux);
     if (activeBleClients > 0) activeBleClients--;
     if (activeBleClients == 0) {
+      bleNegotiatedMtu = 23;
       pendingAbsenceCheck = true;
     }
     portEXIT_CRITICAL(&bleMux);
@@ -432,33 +429,7 @@ void initNimBLE() {
   pAdvertising->setName(BLE_DEFAULT_NAME);
   pAdvertising->start();
 
-  logDebug("BLE", "NimBLE actif : " BLE_DEFAULT_NAME);
-}
-
-void updateLockedNameRotation(unsigned long nowMs) {
-  if (pServer == nullptr) return;
-
-  if (activeBleClients > 0 || pServer->getConnectedCount() > 0 || !bikeLocked) {
-    if (lockedNameModeActive) {
-      lockedNameModeActive = false;
-      setBleAdvertisingName(BLE_DEFAULT_NAME);
-    }
-    return;
-  }
-
-  if (!lockedNameModeActive) {
-    lockedNameModeActive = true;
-    lockedNameIdx = 0;
-    lastLockedNameRotateMs = nowMs;
-    setBleAdvertisingName(LOCKED_NAME_LIST[lockedNameIdx]);
-    return;
-  }
-
-  if ((nowMs - lastLockedNameRotateMs) >= LOCKED_NAME_ROTATE_MS) {
-    lastLockedNameRotateMs = nowMs;
-    lockedNameIdx = (lockedNameIdx + 1) % LOCKED_NAME_COUNT;
-    setBleAdvertisingName(LOCKED_NAME_LIST[lockedNameIdx]);
-  }
+  logDebug("BLE", "NimBLE actif (nom fixe) : " BLE_DEFAULT_NAME);
 }
 
 // =========================================================================
@@ -534,10 +505,7 @@ void setBikeLocked(bool locked, bool playUnlockWave = true) {
     bikeLocked = false;
     alarmState = ALARM_STANDBY;
     stopAlarmOutputs();
-    if (lockedNameModeActive) {
-      lockedNameModeActive = false;
-      setBleAdvertisingName(BLE_DEFAULT_NAME);
-    }
+    zeroSpeedSentForStop = false;
     if (wasLocked && playUnlockWave) {
       unlockWaveActive = true;
       unlockWaveStartMs = now;
@@ -841,7 +809,7 @@ void pollInputs() {
 }
 
 // =========================================================================
-// 11. CAPTEURS, MACHINE À ÉTATS ALARME & TÉLÉMÉTRIE
+// 11. CAPTEURS, ALARME & TÉLÉMÉTRIE (SANS SPAM À L'ARRÊT)
 // =========================================================================
 bool readBrakePinRaw() {
   int raw = digitalRead(PIN_SW_BRK);
@@ -986,32 +954,48 @@ void updateSensorsAndTelemetry() {
     }
   }
 
+  bool pulseReady = false;
+  unsigned long deltaUs = 0;
+  unsigned long revsCopy = 0;
+  unsigned long lastPulseCopy = 0;
+
+  noInterrupts();
   if (newWheelPulseFromIsr) {
     newWheelPulseFromIsr = false;
     wheelPulseEdge = true;
   }
-
   if (newWheelPulse) {
     newWheelPulse = false;
-    unsigned long deltaUs = wheelDeltaMicros;
-    if (deltaUs > 0) {
-      float speedMs = WHEEL_CIRC_M / (deltaUs / 1000000.0f);
-      float rawSpeedKmh = speedMs * 3.6f;
+    pulseReady = true;
+    deltaUs = wheelDeltaMicros;
+  }
+  revsCopy = totalWheelRevs;
+  lastPulseCopy = lastWheelPulseMicros;
+  interrupts();
 
-      if (rawSpeedKmh < MIN_VALID_SPEED_KMH) {
-        currentSpeedKmh = 0.0f;
-      } else if (rawSpeedKmh <= MAX_PLAUSIBLE_SPEED_KMH) {
-        currentSpeedKmh = rawSpeedKmh;
-        if (speedMs > 0.05f) {
-          unsigned long computedMs = (unsigned long)((TRON_DISTANCE_M / speedMs) * 1000.0f);
-          tronTransitMs = constrain(computedMs, 150UL, 8000UL);
-        }
+  if (pulseReady && deltaUs > 0) {
+    float speedMs = WHEEL_CIRC_M / (deltaUs / 1000000.0f);
+    float rawSpeedKmh = speedMs * 3.6f;
+
+    if (rawSpeedKmh < MIN_VALID_SPEED_KMH) {
+      currentSpeedKmh = 0.0f;
+    } else if (rawSpeedKmh <= MAX_PLAUSIBLE_SPEED_KMH) {
+      float clampedSample = std::min(rawSpeedKmh, MAX_SPEED_KMH);
+      currentSpeedKmh = (currentSpeedKmh <= 0.0f)
+                            ? clampedSample
+                            : (0.65f * clampedSample + 0.35f * currentSpeedKmh);
+      currentSpeedKmh = constrain(currentSpeedKmh, 0.0f, MAX_SPEED_KMH);
+
+      if (speedMs > 0.05f) {
+        unsigned long computedMs = (unsigned long)((TRON_DISTANCE_M / speedMs) * 1000.0f);
+        tronTransitMs = constrain(computedMs, 150UL, 8000UL);
       }
     }
-    totalDistanceKm = (totalWheelRevs * WHEEL_CIRC_M) / 1000.0f;
+    totalDistanceKm = (revsCopy * WHEEL_CIRC_M) / 1000.0f;
 
     if (currentSpeedKmh >= MIN_VALID_SPEED_KMH) {
       lastRollActiveMs = now;
+      zeroSpeedSentForStop = false;
       if (!isRolling) {
         isRolling = true;
         hasEverRolled = true;
@@ -1023,7 +1007,7 @@ void updateSensorsAndTelemetry() {
     }
   }
 
-  if (lastWheelPulseMicros == 0 || (nowUs - lastWheelPulseMicros) > 3953000UL) {
+  if (lastPulseCopy == 0 || (nowUs - lastPulseCopy) > WHEEL_STOP_TIMEOUT_US) {
     currentSpeedKmh = 0.0f;
     if (isRolling) {
       isRolling = false;
@@ -1036,15 +1020,15 @@ void updateSensorsAndTelemetry() {
     return;
   }
 
+  // Synchronisation rampes avant (ecoBrightnessFactor) et SCA (10 s)
   if (!hasEverRolled || !isRolling) {
-    ecoBrightnessFactor = 0.50f;
+    unsigned long stopElapsed = now - rollStateChangedMs;
+    float s = smoothstep01((float)stopElapsed / (float)ECO_RAMP_MS);
+    ecoBrightnessFactor = 1.0f - 0.50f * s;
   } else {
     unsigned long rollElapsed = now - rollStateChangedMs;
-    if (rollElapsed >= ECO_RAMP_MS) {
-      ecoBrightnessFactor = 1.0f;
-    } else {
-      ecoBrightnessFactor = 0.50f + 0.50f * ((float)rollElapsed / (float)ECO_RAMP_MS);
-    }
+    float s = smoothstep01((float)rollElapsed / (float)ECO_RAMP_MS);
+    ecoBrightnessFactor = 0.50f + 0.50f * s;
   }
 
   if (currentLightMode == LIGHT_INHIBIT || currentLightMode == LIGHT_LOW) {
@@ -1053,14 +1037,11 @@ void updateSensorsAndTelemetry() {
     scaFadeFactor = 1.0f;
   } else {
     if (!hasEverRolled || !isRolling) {
-      scaFadeFactor = 1.0f;
+      unsigned long stopElapsed = now - rollStateChangedMs;
+      float s = smoothstep01((float)stopElapsed / (float)SCA_FADEOUT_MS);
+      scaFadeFactor = 1.0f - s;
     } else {
-      unsigned long rollElapsed = now - rollStateChangedMs;
-      if (rollElapsed >= SCA_FADEOUT_MS) {
-        scaFadeFactor = 0.0f;
-      } else {
-        scaFadeFactor = 1.0f - ((float)rollElapsed / (float)SCA_FADEOUT_MS);
-      }
+      scaFadeFactor = 0.0f;
     }
   }
 
@@ -1097,19 +1078,43 @@ void updateSensorsAndTelemetry() {
     }
   }
 
+  // Télémétrie : pas de spam à l'arrêt, pas d'envoi si déconnecté
+  if (!isBleReadyToNotify()) return;
+
+  if (currentOpMode == MODE_LAUNCH_CONTROL && lcShowingResult && now < lcResultShowUntilMs) {
+    if ((now - lastTelemetryFast) >= 2000) {
+      lastTelemetryFast = now;
+      sendFrame("speed:" + String(lcRecordedSec, 1) + "s");
+    }
+    return;
+  }
+
+  if (currentSpeedKmh < MIN_VALID_SPEED_KMH) {
+    if (!zeroSpeedSentForStop) {
+      zeroSpeedSentForStop = true;
+      lastTelemetryFast = now;
+      sendFrame("speed:0.0");
+      if (fabsf(totalDistanceKm - lastSentDistanceKm) >= 0.01f) {
+        lastSentDistanceKm = totalDistanceKm;
+        sendFrame("distance:" + String(totalDistanceKm, 2));
+      }
+    }
+    return;
+  }
+
   if ((now - lastTelemetryFast) >= 2000) {
     lastTelemetryFast = now;
-    if (currentOpMode == MODE_LAUNCH_CONTROL && lcShowingResult && now < lcResultShowUntilMs) {
-      sendFrame("speed:" + String(lcRecordedSec, 1) + "s");
-    } else {
-      sendFrame("speed:" + String(currentSpeedKmh, 1));
+    float clampedOut = constrain(currentSpeedKmh, 0.0f, MAX_SPEED_KMH);
+    sendFrame("speed:" + String(clampedOut, 1));
+    if (fabsf(totalDistanceKm - lastSentDistanceKm) >= 0.01f) {
+      lastSentDistanceKm = totalDistanceKm;
+      sendFrame("distance:" + String(totalDistanceKm, 2));
     }
-    sendFrame("distance:" + String(totalDistanceKm, 2));
   }
 }
 
 // =========================================================================
-// 12. HELPERS DE RENDU & ANIMATION DE DÉVERROUILLAGE (SANS SON)
+// 12. HELPERS DE RENDU & ANIMATIONS VERROU / DÉVERROU
 // =========================================================================
 void fillSegment(CRGB* strip, int startIdx, int count, CRGB color) {
   for (int i = startIdx; i < startIdx + count; i++) {
@@ -1186,8 +1191,7 @@ bool renderUnlockWave(unsigned long now) {
     leds_AR_R[i] = col;
   }
 
-  uint8_t hpDuty = (uint8_t)(160.0f * env);
-  setHeadlightsPwm(0, hpDuty);
+  setHeadlightsPwm(0, (uint8_t)(160.0f * env));
   FastLED.show();
   return true;
 }
@@ -1197,7 +1201,9 @@ void renderSysGauge(bool dimGreenMode) {
   int sysLastIdx = TOTAL_HCR_SYS - 1;
   int speedBarCount = PX_SYS - 1;
 
-  if (dimGreenMode && currentSpeedKmh <= 0.5f) {
+  float clampedSpeed = constrain(currentSpeedKmh, 0.0f, MAX_SPEED_KMH);
+
+  if (dimGreenMode && clampedSpeed <= 0.5f) {
     for (int i = 0; i < PX_SYS; i++) {
       leds_HCR_SYS[sysStartIdx + i] = CRGB(0, 26, 0);
     }
@@ -1205,13 +1211,14 @@ void renderSysGauge(bool dimGreenMode) {
   }
 
   if (speedBarCount > 0) {
-    float clampedSpeed = constrain(currentSpeedKmh, 0.0f, MAX_SPEED_KMH);
-    int litPixels = map((int)(clampedSpeed * 10), 0, (int)(MAX_SPEED_KMH * 10), 0, speedBarCount);
+    float ratio = clampedSpeed / MAX_SPEED_KMH;
+    int litPixels = (int)lroundf(ratio * (float)speedBarCount);
+    litPixels = constrain(litPixels, 0, speedBarCount);
     uint8_t bri = (currentLightMode != LIGHT_OFF) ? (SYS_MAX_BRIGHT / 2) : SYS_MAX_BRIGHT;
 
     for (int i = 0; i < speedBarCount; i++) {
       if (i < litPixels) {
-        uint8_t hue = map(i, 0, speedBarCount, 160, 0);
+        uint8_t hue = (uint8_t)map(i, 0, std::max(1, speedBarCount - 1), 160, 0);
         leds_HCR_SYS[sysStartIdx + i] = CHSV(hue, 255, bri);
       } else {
         leds_HCR_SYS[sysStartIdx + i] = dimGreenMode ? CRGB(0, 20, 0) : CRGB::Black;
@@ -1247,7 +1254,7 @@ void updateHeadlightsHardware() {
 }
 
 // =========================================================================
-// 13. RENDU ALARME PRIORITAIRE
+// 13. RENDU ALARME PRIORITAIRE & VERROUILLAGE SOBRE
 // =========================================================================
 void renderAlarmPriority(unsigned long now) {
   FastLED.setBrightness(255);
@@ -1256,33 +1263,27 @@ void renderAlarmPriority(unsigned long now) {
   float exitFactor = 1.0f;
   if (alarmExitingSmooth) {
     unsigned long outElapsed = now - alarmExitFadeStartMs;
-    exitFactor = 1.0f - constrain((float)outElapsed / (float)ALARM_RAMP_OUT_MS, 0.0f, 1.0f);
+    exitFactor = 1.0f - smoothstep01((float)outElapsed / (float)ALARM_RAMP_OUT_MS);
   }
 
   if (alarmState == ALARM_ARMING) {
     unsigned long elapsed = now - alarmArmStartMs;
-    uint8_t fadeBri = (elapsed >= ALARM_ARM_FADE_MS)
-                          ? 0
-                          : (uint8_t)map(elapsed, 0, ALARM_ARM_FADE_MS, 255, 0);
+    float p = constrain((float)elapsed / (float)ALARM_ARM_FADE_MS, 0.0f, 1.0f);
+    uint8_t fadeBri = (uint8_t)((1.0f - smoothstep01(p)) * 140.0f);
 
-    uint32_t toneHz = 0;
-    if (elapsed < 130) {
-      toneHz = map(elapsed, 0, 130, 1400, 2400);
-    } else if (elapsed >= 230 && elapsed < 360) {
-      toneHz = map(elapsed, 230, 360, 1800, 3000);
-    }
-    setPassiveBuzzerTone(toneHz, toneHz ? 160 : 0);
-    setHeadlightsPwm(fadeBri, fadeBri);
+    setPassiveBuzzerTone(0, 0);
+    setSirenActive(false);
+    setHeadlightsPwm(0, (uint8_t)(fadeBri * 0.4f));
 
-    CRGB w = CRGB(fadeBri, fadeBri, fadeBri);
-    fill_solid(leds_AV_L, TOTAL_AV_L, w);
-    fill_solid(leds_AV_R, TOTAL_AV_R, w);
-    fill_solid(leds_HC_L, TOTAL_HC_L, w);
-    fill_solid(leds_HCR_SYS, TOTAL_HCR_SYS, w);
-    fill_solid(leds_SCA, TOTAL_SCA, w);
-    fill_solid(leds_SEL, TOTAL_SEL, w);
-    fill_solid(leds_AR_L, TOTAL_AR_L, w);
-    fill_solid(leds_AR_R, TOTAL_AR_R, w);
+    CRGB subtle = CRGB(fadeBri, (uint8_t)(fadeBri * 0.85f), fadeBri);
+    fill_solid(leds_AV_L, TOTAL_AV_L, subtle);
+    fill_solid(leds_AV_R, TOTAL_AV_R, subtle);
+    fill_solid(leds_HC_L, TOTAL_HC_L, subtle);
+    fill_solid(leds_HCR_SYS, TOTAL_HCR_SYS, subtle);
+    fill_solid(leds_SCA, TOTAL_SCA, subtle);
+    fill_solid(leds_SEL, TOTAL_SEL, subtle);
+    fill_solid(leds_AR_L, TOTAL_AR_L, subtle);
+    fill_solid(leds_AR_R, TOTAL_AR_R, subtle);
   }
   else if (alarmState == ALARM_STANDBY) {
     setPassiveBuzzerTone(0, 0);
@@ -1296,7 +1297,7 @@ void renderAlarmPriority(unsigned long now) {
   else if (alarmState == ALARM_LEVEL1) {
     setSirenActive(false);
 
-    float inFactor = constrain((float)(now - alarmLvl1StartMs) / (float)ALARM_RAMP_IN_MS, 0.0f, 1.0f);
+    float inFactor = smoothstep01((float)(now - alarmLvl1StartMs) / (float)ALARM_RAMP_IN_MS);
     float env = inFactor * exitFactor;
 
     if (!alarmExitingSmooth && now < alarmLvl1BeepUntilMs) {
@@ -1915,8 +1916,10 @@ void setup() {
   FastLED.clear();
   FastLED.show();
 
-  lastRollActiveMs = millis();
-  tronCycleStartMs = millis();
+  unsigned long now = millis();
+  lastRollActiveMs = now;
+  rollStateChangedMs = now;
+  tronCycleStartMs = now;
   resetMusicBands();
 
   initNimBLE();
@@ -1924,9 +1927,7 @@ void setup() {
 }
 
 void loop() {
-  unsigned long now = millis();
   pollInputs();
-  updateLockedNameRotation(now);
   updateSensorsAndTelemetry();
   updateAllOutputs();
 }
